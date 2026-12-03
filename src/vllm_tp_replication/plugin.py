@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""vLLM general plugin: applies the TP-replication pull requests as patches.
+
+vLLM loads general plugins in every process, so the patches reach the workers. The
+plugin does nothing unless one of its switches is set, and it steps aside for each
+feature the installed vLLM already ships (the upstream pull requests merged).
+"""
+
+import importlib.util
+import sys
+
+from vllm.logger import init_logger
+
+from vllm_tp_replication import _envs
+
+logger = init_logger("vllm.tp_replication")
+_applied = False
+
+# Switch -> (upstream module whose presence means vLLM ships it, patch module).
+_FEATURES = (
+    (
+        "VLLM_TRITON_SYNC_AUTOTUNE_TP",
+        "vllm.triton_utils.tp_synced_autotune",
+        "autotune_patch",
+    ),
+    (
+        "VLLM_DETERMINISTIC_SPARSE_TOPK",
+        "vllm.model_executor.layers.canonical_topk",
+        "topk_patch",
+    ),
+    (
+        "VLLM_QWEN3_5_REPLICATE_FFN",
+        "vllm.model_executor.models.qwen3_5_replicate",
+        "models.qwen3_5",
+    ),
+)
+
+# What each replication switch needs underneath it (the PRs are stacked).
+_NEEDS = {
+    "VLLM_QWEN3_5_REPLICATE_FFN": ("autotune_patch",),
+}
+
+
+def _ships(module: str) -> bool:
+    loaded = sys.modules.get(module)
+    if loaded is not None:
+        # Our own alias (a second load in this process) is not vLLM's.
+        return not loaded.__name__.startswith("vllm_tp_replication")
+    try:
+        return importlib.util.find_spec(module) is not None
+    except ModuleNotFoundError:
+        return False
+
+
+_import = importlib.import_module
+
+
+def register() -> None:
+    global _applied
+    if _applied:
+        return
+    wanted = [f for f in _FEATURES if _envs.FLAGS[f[0]]()]
+    if not wanted:
+        return
+    _applied = True
+    _envs.register()
+    patches: list[str] = []
+    for flag, upstream, patch in wanted:
+        if _ships(upstream):
+            logger.info("vLLM ships %s; vllm-tp-replication leaves it alone", flag)
+            continue
+        for need in _NEEDS.get(flag, ()):
+            if need not in patches:
+                patches.append(need)
+        if patch not in patches:
+            patches.append(patch)
+    # The base patches are cheap and only take effect under their own switch, so a
+    # replication switch can install them (as the PR's model code does).
+    for patch in patches:
+        _import(f"vllm_tp_replication.{patch}").apply()
+    if patches:
+        logger.info("vllm-tp-replication applied: %s", ", ".join(patches))

@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-tp-replication"
+dynamic = ["version"]
+description = "TP block replication for vLLM: keep chosen blocks whole on every TP rank to skip their all-reduce on slow links"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = []  # torch, triton and vllm come from the serving environment
+
+[project.optional-dependencies]
+test = ["pytest", "tblib"]
+
+[project.entry-points."vllm.general_plugins"]
+tp_replication = "vllm_tp_replication.plugin:register"
+
+[tool.setuptools.dynamic]
+version = { attr = "vllm_tp_replication.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 88
+# Copied unchanged from the vLLM pull requests (vLLM's own ruff settings).
+extend-exclude = [
+    "src/vllm_tp_replication/tp_synced_autotune.py",
+    "src/vllm_tp_replication/canonical_topk.py",
+    "src/vllm_tp_replication/models/qwen3_5_replicate.py",
+    "tests/test_tp_synced_autotune.py",
+    "tests/test_canonical_topk.py",
+    "tests/test_qwen3_5_replicate_ffn.py",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]

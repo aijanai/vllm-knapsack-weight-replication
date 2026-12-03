@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The plugin's own wiring: gating, stepping aside, and the Qwen3.5 MLP patch."""
+
+import importlib
+import sys
+
+import pytest
+
+from vllm_tp_replication import _patching, plugin
+from vllm_tp_replication.models import qwen3_5
+
+FLAGS = ("VLLM_TRITON_SYNC_AUTOTUNE_TP", "VLLM_DETERMINISTIC_SPARSE_TOPK", qwen3_5.FLAG)
+
+
+@pytest.fixture
+def fresh(monkeypatch: pytest.MonkeyPatch):
+    for flag in FLAGS:
+        monkeypatch.delenv(flag, raising=False)
+    monkeypatch.setattr(plugin, "_applied", False)
+    applied: list[str] = []
+
+    def fake_import(name):
+        return type("M", (), {"apply": staticmethod(lambda: applied.append(name))})
+
+    monkeypatch.setattr(plugin, "_import", fake_import)
+    return applied
+
+
+def test_no_switch_no_patch(fresh):
+    plugin.register()
+    assert fresh == []
+    assert not plugin._applied
+
+
+def test_replication_switch_brings_its_base(fresh, monkeypatch):
+    monkeypatch.setenv(qwen3_5.FLAG, "1")
+    monkeypatch.setattr(plugin, "_ships", lambda module: False)
+    plugin.register()
+    assert fresh == [
+        "vllm_tp_replication.autotune_patch",
+        "vllm_tp_replication.models.qwen3_5",
+    ]
+
+
+def test_steps_aside_when_vllm_ships_it(fresh, monkeypatch):
+    monkeypatch.setenv("VLLM_TRITON_SYNC_AUTOTUNE_TP", "1")
+    monkeypatch.setattr(plugin, "_ships", lambda module: True)
+    plugin.register()
+    assert fresh == []
+
+
+def test_loaded_twice_applies_once(fresh, monkeypatch):
+    monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "1")
+    monkeypatch.setattr(plugin, "_ships", lambda module: False)
+    plugin.register()
+    plugin.register()
+    assert fresh == ["vllm_tp_replication.topk_patch"]
+
+
+def test_wrappers_apply_once_each():
+    class C:
+        def f(self):
+            return [0]
+
+    def add(n):
+        def make(original):
+            return lambda self: original(self) + [n]
+
+        make.__qualname__ = f"add{n}"
+        return make
+
+    one, two = add(1), add(2)
+    for _ in range(2):
+        _patching.wrap_method(C, "f", one)
+        _patching.wrap_method(C, "f", two)
+    assert C().f() == [0, 1, 2]
+
+
+def test_missing_hook_point_fails_loudly():
+    with pytest.raises(_patching.HookPointMissing, match="not supported"):
+        _patching.require("vllm.v1.worker.gpu_worker", "Worker.no_such_method")
+
+
+@pytest.mark.parametrize("module", qwen3_5._MODULES)
+@pytest.mark.parametrize("on", [False, True])
+def test_qwen3_5_mlp_is_whole_under_the_switch(monkeypatch, module, on):
+    if on:
+        monkeypatch.setenv(qwen3_5.FLAG, "1")
+    else:
+        monkeypatch.delenv(qwen3_5.FLAG, raising=False)
+    mod = importlib.import_module(module)
+    cls = mod.Qwen3NextMLP
+    assert cls._vllm_tp_replication_mlp
+    seen = {}
+    base = cls.__mro__[1]
+    monkeypatch.setattr(base, "__init__", lambda self, *a, **kw: seen.update(kw))
+    cls(hidden_size=8, intermediate_size=16, hidden_act="silu", prefix="m.mlp")
+    assert seen.get("disable_tp", False) is on
+
+
+def test_qwen3_5_patch_is_idempotent():
+    mlp = {m: sys.modules[m].Qwen3NextMLP for m in qwen3_5._MODULES if m in sys.modules}
+    qwen3_5.apply()
+    for m, cls in mlp.items():
+        assert sys.modules[m].Qwen3NextMLP is cls
