@@ -33,6 +33,9 @@ extend-exclude = [
     "tests/test_tp_synced_autotune.py",
     "tests/test_canonical_topk.py",
     "tests/test_qwen3_5_replicate_ffn.py",
+    "tests/test_dsa_replicate_routing.py",
+    "tests/test_minimax_m3_replicate_attn.py",
+    "src/vllm_tp_replication/upstream",
 ]
 
 [tool.ruff.lint]

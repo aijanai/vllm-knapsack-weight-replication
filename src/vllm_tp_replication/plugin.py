@@ -34,15 +34,34 @@ _FEATURES = (
         "vllm.model_executor.models.qwen3_5_replicate",
         "models.qwen3_5",
     ),
+    # No new upstream module: the flag in vllm.envs means vLLM ships the PR.
+    ("VLLM_DSA_REPLICATE_ATTN", "envs:VLLM_DSA_REPLICATE_ATTN", "models.dsa"),
+    (
+        "VLLM_DSV41_REPLICATE_MIXER",
+        "envs:VLLM_DSV41_REPLICATE_MIXER",
+        "models.deepseek_v41",
+    ),
+    (
+        "VLLM_MINIMAX_M3_REPLICATE_ATTN",
+        "vllm.models.minimax_m3.common.replicate",
+        "models.minimax_m3",
+    ),
 )
 
 # What each replication switch needs underneath it (the PRs are stacked).
 _NEEDS = {
     "VLLM_QWEN3_5_REPLICATE_FFN": ("autotune_patch",),
+    "VLLM_DSA_REPLICATE_ATTN": ("autotune_patch", "topk_patch"),
+    "VLLM_DSV41_REPLICATE_MIXER": ("autotune_patch", "topk_patch"),
+    "VLLM_MINIMAX_M3_REPLICATE_ATTN": ("autotune_patch",),
 }
 
 
 def _ships(module: str) -> bool:
+    if module.startswith("envs:"):
+        import vllm.envs as envs
+
+        return module[5:] in envs.environment_variables
     loaded = sys.modules.get(module)
     if loaded is not None:
         # Our own alias (a second load in this process) is not vLLM's.
@@ -64,10 +83,11 @@ def register() -> None:
     if not wanted:
         return
     _applied = True
+    shipped = {flag for flag, upstream, _ in wanted if _ships(upstream)}
     _envs.register()
     patches: list[str] = []
     for flag, upstream, patch in wanted:
-        if _ships(upstream):
+        if flag in shipped:
             logger.info("vLLM ships %s; vllm-tp-replication leaves it alone", flag)
             continue
         for need in _NEEDS.get(flag, ()):

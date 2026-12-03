@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The model pull requests' symbols are installed on import, and only on the vLLM
+they were written for."""
+
+import importlib
+import inspect
+import sys
+import types
+
+import pytest
+
+from vllm_tp_replication import _transplant
+from vllm_tp_replication._patching import HookPointMissing
+from vllm_tp_replication.upstream.dsa import manifest as dsa
+from vllm_tp_replication.upstream.dsv41 import manifest as dsv41
+from vllm_tp_replication.upstream.minimax_m3 import manifest as minimax_m3
+
+MANIFESTS = {"dsa": dsa, "dsv41": dsv41, "minimax_m3": minimax_m3}
+
+
+def _entries():
+    for feature, manifest in MANIFESTS.items():
+        for entry in manifest.ENTRIES:
+            yield pytest.param(entry, id=f"{feature}:{entry['module']}")
+
+
+@pytest.mark.parametrize("entry", list(_entries()))
+def test_symbols_are_the_pull_request_version(entry):
+    """Every listed symbol now has the PR's source (conftest applied the patches)."""
+    mod = importlib.import_module(entry["module"])
+    if entry.get("new_module"):
+        assert mod.__file__.endswith(entry["file"])
+        return
+    pr = _transplant.symbol_sources((_transplant._PKG / entry["file"]).read_text())
+    for name in entry["symbols"]:
+        owner, _, attr = name.rpartition(".")
+        value = getattr(getattr(mod, owner), attr) if owner else getattr(mod, name)
+        if not callable(value) or isinstance(value, type):
+            continue
+        fn = inspect.unwrap(getattr(value, "__func__", value))
+        assert fn.__code__.co_filename.endswith(entry["file"]), name
+        assert fn.__code__.co_firstlineno >= pr[name][2], name
+
+
+def test_routing_helpers_exist():
+    from vllm.model_executor.layers.linear import MinimaxM3QKVParallelLinearWithIndexer
+    from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+
+    assert hasattr(DeepseekV32Attention, "use_tp_path")
+    assert "replicate" in inspect.signature(DeepseekV4Attention.__init__).parameters
+    sig = inspect.signature(MinimaxM3QKVParallelLinearWithIndexer.__init__)
+    assert "disable_tp" in sig.parameters
+
+
+def test_mismatched_vllm_is_refused(tmp_path, monkeypatch):
+    """A module whose source differs from the PR base is left untouched."""
+    src = tmp_path / "fake_vllm_mod.py"
+    src.write_text("def f():\n    return 'installed'\n")
+    pr = tmp_path / "pr.py"
+    pr.write_text("def f():\n    return 'pr'\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    mod = importlib.import_module("fake_vllm_mod")
+    entry = {"module": "fake_vllm_mod", "file": str(pr), "symbols": {"f": "0" * 16}}
+    with pytest.raises(HookPointMissing, match="differs from the pull request base"):
+        _transplant.transplant(mod, entry, "TEST")
+    assert mod.f() == "installed"
+    base_hash = _transplant.symbol_sources(src.read_text())["f"][1]
+    entry["symbols"]["f"] = base_hash
+    _transplant.transplant(mod, entry, "TEST")
+    assert mod.f() == "pr"
+    sys.modules.pop("fake_vllm_mod", None)
+
+
+def test_super_and_methods(tmp_path, monkeypatch):
+    src = tmp_path / "fake_cls_mod.py"
+    src.write_text(
+        "class A:\n    def g(self):\n        return 1\n"
+        "class B(A):\n    def g(self):\n        return super().g()\n"
+    )
+    pr = tmp_path / "pr_cls.py"
+    pr.write_text(
+        "class A:\n    def g(self):\n        return 1\n"
+        "class B(A):\n    def g(self):\n        return super().g() + 10\n"
+        "    flag = True\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    mod = importlib.import_module("fake_cls_mod")
+    base = _transplant.symbol_sources(src.read_text())
+    entry = {
+        "module": "fake_cls_mod",
+        "file": str(pr),
+        "symbols": {"B.g": base["B.g"][1], "B.flag": None},
+    }
+    _transplant.transplant(mod, entry, "TEST")
+    assert mod.B().g() == 11 and mod.B.flag is True
+    sys.modules.pop("fake_cls_mod", None)
+
+
+def test_after_import_hook(tmp_path, monkeypatch):
+    (tmp_path / "late_mod.py").write_text("X = 1\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    seen = []
+    _transplant.after_import("late_mod", lambda m: seen.append(m.X))
+    assert seen == []
+    importlib.import_module("late_mod")
+    assert seen == [1]
+    sys.modules.pop("late_mod", None)
+    _transplant._finder.after.pop("late_mod")
+    assert isinstance(sys.modules.get("vllm"), types.ModuleType)
