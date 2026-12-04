@@ -496,3 +496,43 @@ def test_probe_compares_with_plain_tp_without_shardq_when_it_loses(monkeypatch):
     # 2 chunks: per layer (0.098 - 0.090) / 4; fixed 0.098 - 0.097, not < 0.
     assert cal.layer_gain_s == pytest.approx(2 * 0.002)
     assert cal.fixed_cost_s == pytest.approx(2 * 0.001)
+
+
+def test_spill_buys_layers_only_when_reloads_cost_less():
+    cal = _cal()
+    cal.layer_gain_s = 10e-6
+    blocks = _blocks(6, extra=1 * GiB)
+    # 2 GiB of budget plus up to 5 GiB of spill (headroom for the rounding).
+    cheap = P.solve(blocks, cal, 2 * GiB, 5 * GiB, 1e-6 / GiB)
+    assert len(cheap[0]) == 6 and cheap[2] == 6 * GiB
+    assert cheap[1] == pytest.approx(60e-6 - 4e-6)
+    dear = P.solve(blocks, cal, 2 * GiB + 8 * MiB, 5 * GiB, 20e-6 / GiB)
+    assert len(dear[0]) == 2 and dear[1] == pytest.approx(20e-6)
+    # No budget left at all: spill alone.
+    assert len(P.solve(blocks, cal, -GiB, 3 * GiB + 8 * MiB, 1e-6 / GiB)[0]) == 3
+
+
+def test_kv_spill_prices_reloads_of_idle_sessions(monkeypatch):
+    monkeypatch.setenv("VLLM_TP_REPLICATION_KV_OFFLOAD_GIB", "8")
+    monkeypatch.setenv("VLLM_TP_REPLICATION_SESSIONS", "10")
+    monkeypatch.setenv("VLLM_TP_REPLICATION_DECODE_BS", "2")
+    monkeypatch.delenv("VLLM_TP_REPLICATION_OSL", raising=False)
+    monkeypatch.setattr(P, "_assumed", {"kv_bytes": 20 * GiB, "tokens": 1})
+    monkeypatch.setattr(P, "_objective", "request (1 prefill chunks + 256 steps)")
+    cal = _cal()
+    cal.h2d_bytes_per_s = 50e9
+    spill, cost = P.kv_spill(cal)
+    # 8 of 10 sessions idle hold 16 GiB; the host takes 8 GiB of it.
+    assert spill == 8 * GiB
+    assert cost == pytest.approx(1 / (8 * 50e9))
+    # Per decode step, OSL converts it; without OSL it is not modeled.
+    monkeypatch.setattr(P, "_objective", "decode step")
+    assert P.kv_spill(cal) == (0, 0.0)
+    monkeypatch.setenv("VLLM_TP_REPLICATION_OSL", "256")
+    assert P.kv_spill(cal)[1] == pytest.approx(1 / 256 / (8 * 50e9))
+    # Never when the user fixed the KV size, and off by default.
+    monkeypatch.setattr(P, "_assumed", {"kv_bytes": 20 * GiB, "kv_fixed": 1})
+    assert P.kv_spill(cal) == (0, 0.0)
+    monkeypatch.delenv("VLLM_TP_REPLICATION_KV_OFFLOAD_GIB")
+    monkeypatch.setattr(P, "_assumed", {"kv_bytes": 20 * GiB})
+    assert P.kv_spill(cal) == (0, 0.0)

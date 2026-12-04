@@ -69,6 +69,10 @@ FLAGS: dict[str, Callable[[], Any]] = {
     "VLLM_TP_REPLICATION_BUDGET_GIB": lambda: float(
         os.getenv("VLLM_TP_REPLICATION_BUDGET_GIB", "0")
     ),
+    # Host RAM per rank for idle sessions' KV (e.g. vLLM's KV offloading).
+    "VLLM_TP_REPLICATION_KV_OFFLOAD_GIB": lambda: float(
+        os.getenv("VLLM_TP_REPLICATION_KV_OFFLOAD_GIB", "0")
+    ),
 }
 
 
