@@ -51,6 +51,8 @@ extend-exclude = [
     "tests/test_dsa_replicate_routing.py",
     "tests/test_minimax_m3_replicate_attn.py",
     "src/vllm_tp_replication/upstream",
+    # Research scripts copied from the benchmark kit (not shipped in the wheel).
+    "tools/offline_planner",
 ]
 
 [tool.ruff.lint]

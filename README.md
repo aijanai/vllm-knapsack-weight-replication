@@ -50,6 +50,10 @@ vllm serve <model> --tensor-parallel-size 2   # unchanged command
 - DSA models (DeepSeek-V3.2, GLM-5.x) and DeepSeek-V4.1 read the plan; the probe runs on a single node. Under a DeepSeek-V4.1 plan the attention class is the one that serves the sharded layers, and the specialized decode (`decode_backend=latency_specialized`) is off.
 - MiniMax-M3 does not read the plan yet: its indexer and KV layout are set for the whole model by the switch, so a per-layer plan needs changes beyond the model file.
 
+## Offline planner
+
+`tools/offline_planner/` holds the roofline planner used to choose the per-model switches before the online planner existed: safetensors headers plus measured all-reduce tables (`tar/`) give the expected step time of each plan. It is a research tool, kept in the repository but not shipped in the package; see its README.
+
 ## How it works
 
 - The files the pull requests add (`tp_synced_autotune.py`, `canonical_topk.py`, `qwen3_5_replicate.py`) are copied unchanged and exposed under their upstream module names, so code written against the pull requests imports them as is. One local change: `canonical_topk.py` skips the blocks past each row's end, so its CUDA-graph grid sized by `max_model_len` costs little at short contexts (72 to 14 us for 32 rows of 2K in a 200K buffer, output unchanged).

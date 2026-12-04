@@ -1,0 +1,31 @@
+
+== TP4 all
+tokens    bytes  graph min  graph p50  eager+gap p50      p90
+     1     8192     79.5us     79.7us        147.5us  154.1us
+     2    16384     89.7us     89.9us        155.3us  162.7us
+     4    32768     99.9us     99.9us        170.1us  176.7us
+     8    65536    116.9us    117.1us          nanus    nanus
+    16   131072    154.7us    155.4us          nanus    nanus
+    32   262144    237.4us    237.5us          nanus    nanus
+    64   524288    383.6us    383.7us          nanus    nanus
+   256  2097152   1192.7us   1193.0us          nanus    nanus
+   512  4194304   2289.5us   2289.7us          nanus    nanus
+  1024  8388608   4484.7us   4485.2us          nanus    nanus
+
+== TP2 pair 0,1
+tokens    bytes  graph min  graph p50  eager+gap p50      p90
+     1     8192     42.8us     44.1us        106.7us  113.2us
+     2    16384     46.5us     46.5us        108.5us  114.8us
+     4    32768     59.1us     59.2us        116.0us  123.8us
+     8    65536     70.7us     70.7us          nanus    nanus
+    16   131072     97.3us     97.3us          nanus    nanus
+    32   262144    147.0us    147.1us          nanus    nanus
+    64   524288    246.0us    246.1us          nanus    nanus
+   256  2097152    783.3us    783.3us          nanus    nanus
+   512  4194304   1525.7us   1527.2us          nanus    nanus
+  1024  8388608   3007.2us   3007.5us          nanus    nanus
+
+== TP2 pair 2,3
+tokens    bytes  graph min  graph p50  eager+gap p50      p90
+DONE
+NCCL version 2.31.2+cuda13.3

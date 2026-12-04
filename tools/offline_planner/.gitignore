@@ -1,0 +1,3 @@
+headers.json
+cfg_*.json
+__pycache__/

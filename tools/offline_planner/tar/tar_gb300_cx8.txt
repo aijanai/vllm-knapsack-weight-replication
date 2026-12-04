@@ -1,0 +1,24 @@
+# 2x DGX Station GB300 over one CX8 400G rail , NCCL_MIN_NCHANNELS=8 QPS=4, measured
+
+== TP2 all
+tokens    bytes  graph min  graph p50  eager+gap p50      p90
+     1    12288      36.8us      36.8us      nanus    nanus
+     2    24576      41.1us      41.1us      nanus    nanus
+     4    49152      44.8us      44.8us      nanus    nanus
+     8    98304      46.1us      46.1us      nanus    nanus
+     1   131072      50.7us      50.7us      nanus    nanus
+    16   196608      63.4us      63.4us      nanus    nanus
+     2   262144      73.3us      73.3us      nanus    nanus
+    32   393216      58.4us      58.4us      nanus    nanus
+     4   524288      66.0us      66.0us      nanus    nanus
+    64   786432      73.6us      73.6us      nanus    nanus
+     8  1048576      89.7us      89.7us      nanus    nanus
+    16  2097152     129.5us     129.5us      nanus    nanus
+   256  3145728     165.6us     165.6us      nanus    nanus
+    32  4194304     212.2us     212.2us      nanus    nanus
+   512  6291456     275.7us     275.7us      nanus    nanus
+    64  8388608     355.4us     355.4us      nanus    nanus
+  1024 12582912     505.5us     505.5us      nanus    nanus
+   256 33554432    1286.4us    1286.4us      nanus    nanus
+   512 67108864    2527.8us    2527.8us      nanus    nanus
+  1024 134217728    5010.4us    5010.4us      nanus    nanus

@@ -1,0 +1,20 @@
+== TP4 all
+     1     5120     89.8us     91.5us        515.7us  837.7us
+     2    10240    100.5us    105.5us        599.7us 1022.1us
+     4    20480    110.8us    117.6us       1023.7us 1176.9us
+     8    40960    100.9us    101.8us          nanus    nanus
+    16    81920    113.1us    115.1us          nanus    nanus
+    32   163840    167.4us    168.1us          nanus    nanus
+    64   327680    255.3us    257.7us          nanus    nanus
+   256  1310720    760.6us    762.9us          nanus    nanus
+== TP2 all
+     1     5120     38.3us     44.5us        482.7us  781.0us
+     2    10240     42.2us     45.2us        318.2us  895.2us
+     4    20480     43.5us     47.1us        268.0us  722.6us
+     8    40960     46.7us     51.9us          nanus    nanus
+    16    81920     61.0us     63.1us          nanus    nanus
+    32   163840     61.9us     67.6us          nanus    nanus
+    64   327680    109.9us    111.6us          nanus    nanus
+   256  1310720    377.8us    379.1us          nanus    nanus
+   512  2621440    338.6us    339.4us          nanus    nanus
+  1024  5242880    442.1us    445.5us          nanus    nanus

@@ -1,0 +1,18 @@
+== TP4 all
+     1     5120     66.4us     67.5us        482.6us  519.6us
+     2    10240     72.5us     73.3us        497.4us  530.7us
+     4    20480     84.9us     85.2us        487.0us  525.5us
+     8    40960     93.8us     95.7us          nanus    nanus
+    16    81920    148.1us    148.7us          nanus    nanus
+    32   163840    229.3us    233.0us          nanus    nanus
+    64   327680    239.2us    240.1us          nanus    nanus
+   256  1310720    839.5us    840.4us          nanus    nanus
+== TP2 pair 0,1
+     1     5120     36.2us     36.3us        194.7us  216.1us
+     2    10240     40.1us     40.4us        199.7us  220.8us
+     4    20480     46.7us     47.0us        208.3us  234.0us
+     8    40960     62.2us     62.4us          nanus    nanus
+    16    81920     92.2us     92.4us          nanus    nanus
+    32   163840    100.4us    100.7us          nanus    nanus
+    64   327680    159.2us    159.5us          nanus    nanus
+   256  1310720    509.8us    509.8us          nanus    nanus

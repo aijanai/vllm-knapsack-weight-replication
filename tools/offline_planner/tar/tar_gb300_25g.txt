@@ -1,0 +1,27 @@
+
+== TP3 all
+tokens    bytes  graph min  graph p50  eager+gap p50      p90
+     2    16384     76.6us     76.7us        136.4us  141.8us
+     4    32768     92.5us     92.8us        152.4us  157.3us
+     8    65536    105.2us    105.4us          nanus    nanus
+    16   131072    138.9us    139.4us          nanus    nanus
+    32   262144    202.9us    203.3us          nanus    nanus
+    64   524288    335.6us    336.0us          nanus    nanus
+   256  2097152   1057.8us   1058.2us          nanus    nanus
+   512  4194304   2035.7us   2036.5us          nanus    nanus
+  1024  8388608   3990.8us   3991.0us          nanus    nanus
+
+== TP2 pair 0,1
+tokens    bytes  graph min  graph p50  eager+gap p50      p90
+     1     8192     46.2us     46.2us        107.0us  113.2us
+     2    16384     49.0us     49.3us        107.7us  115.6us
+     4    32768     59.6us     59.8us        114.6us  121.5us
+     8    65536     71.8us     71.9us          nanus    nanus
+    16   131072     98.6us     98.6us          nanus    nanus
+    32   262144    148.3us    148.3us          nanus    nanus
+    64   524288    247.0us    247.2us          nanus    nanus
+   256  2097152    785.4us    786.2us          nanus    nanus
+   512  4194304   1527.1us   1528.0us          nanus    nanus
+  1024  8388608   3006.8us   3006.9us          nanus    nanus
+DONE
+ve] via NET/IB/0/GDRDMA/flush=None
