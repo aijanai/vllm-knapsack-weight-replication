@@ -74,3 +74,7 @@ Validated so far: the tests above on an RTX 4090 (86 passed; 2 skipped, which ne
 ## License
 
 Apache-2.0, like vLLM.
+
+## Releases
+
+Pushing a GitHub release whose tag is `v<version>` (the `__version__` in `src/vllm_tp_replication/__init__.py`) publishes the wheel and sdist to PyPI through trusted publishing: no PyPI token is stored in the repository. The workflow refuses a tag that does not match the version, and checks that the wheel carries every file the plugin loads.

@@ -9,10 +9,25 @@ description = "TP block replication for vLLM: keep chosen blocks whole on every 
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
+authors = [{ name = "Alberto Massidda" }]
+keywords = ["vllm", "tensor-parallelism", "inference", "llm", "plugin"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = []  # torch, triton and vllm come from the serving environment
 
 [project.optional-dependencies]
 test = ["pytest", "tblib"]
+
+[project.urls]
+Homepage = "https://github.com/aijanai/vllm-tp-replication"
+Issues = "https://github.com/aijanai/vllm-tp-replication/issues"
+RFC = "https://github.com/vllm-project/vllm/issues/66873"
 
 [project.entry-points."vllm.general_plugins"]
 tp_replication = "vllm_tp_replication.plugin:register"
