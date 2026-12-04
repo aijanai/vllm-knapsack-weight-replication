@@ -7,13 +7,14 @@ import pytest
 import torch
 
 from vllm_tp_replication import _envs, autotune_patch, topk_patch
-from vllm_tp_replication.models import deepseek_v41, dsa, minimax_m3, qwen3_5
+from vllm_tp_replication.models import deepseek_v41, dsa, dsa_auto, minimax_m3, qwen3_5
 
 _envs.register()
 autotune_patch.apply()
 topk_patch.apply()
 qwen3_5.apply()
 dsa.apply()
+dsa_auto.apply()
 deepseek_v41.apply()
 minimax_m3.apply()
 
@@ -27,3 +28,49 @@ def workspace_init():
         init_workspace_manager(torch.device(0))
     yield
     reset_workspace_manager()
+
+
+@pytest.fixture(autouse=True)
+def _unshadow_envs():
+    """monkeypatch.setattr(envs, NAME, ...) leaves a real attribute on teardown
+    when vLLM served NAME through its module __getattr__; drop such leftovers so
+    later tests read the environment again."""
+    import vllm.envs as envs
+
+    for name in list(envs.environment_variables):
+        envs.__dict__.pop(name, None)
+    yield
+
+
+@pytest.fixture
+def dist_init():
+    """vLLM's tests/conftest.py fixture: a one-rank distributed environment."""
+    import contextlib
+    import os
+    import tempfile
+
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.platforms import current_platform
+
+    fd, temp_file = tempfile.mkstemp()
+    os.close(fd)
+    try:
+        with set_current_vllm_config(VllmConfig()):
+            init_distributed_environment(
+                world_size=1,
+                rank=0,
+                distributed_init_method=f"file://{temp_file}",
+                local_rank=0,
+                backend=current_platform.dist_backend,
+            )
+            initialize_model_parallel(1, 1)
+            yield
+        cleanup_dist_env_and_memory()
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_file)

@@ -46,6 +46,12 @@ _FEATURES = (
         "vllm.models.minimax_m3.common.replicate",
         "models.minimax_m3",
     ),
+    # The online planner (per-layer plans); not an upstream pull request.
+    (
+        "VLLM_TP_REPLICATION_PLAN",
+        "vllm.model_executor.layers.tp_replication_planner",
+        "models.dsa_auto",
+    ),
 )
 
 # What each replication switch needs underneath it (the PRs are stacked).
@@ -54,6 +60,8 @@ _NEEDS = {
     "VLLM_DSA_REPLICATE_ATTN": ("autotune_patch", "topk_patch"),
     "VLLM_DSV41_REPLICATE_MIXER": ("autotune_patch", "topk_patch"),
     "VLLM_MINIMAX_M3_REPLICATE_ATTN": ("autotune_patch",),
+    # Its DSA model code extends the DSA pull request's.
+    "VLLM_TP_REPLICATION_PLAN": ("autotune_patch", "topk_patch", "models.dsa"),
 }
 
 

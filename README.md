@@ -28,8 +28,25 @@ With no switch set the plugin does nothing.
 | Qwen4Exp GDN and QSA mixers | vllm-project/vllm#66870 | to do |
 | Muse Spark attention | vllm-project/vllm#66871 | to do |
 | NemotronH Mamba2 and attention mixers | vllm-project/vllm#66872 | to do |
+| `VLLM_TP_REPLICATION_PLAN` | Online planner (this package, not a pull request): per-layer plans, picked at startup from a probe and a memory budget | DSA models |
 
 A replication switch installs what it needs underneath: the synced autotune for every model, and the canonical top-k for the sparse-attention models. Without them the ranks of a replicated block drift apart in the last bits, and nothing re-syncs them.
+
+## Online planner
+
+Instead of replicating every layer, `VLLM_TP_REPLICATION_PLAN` picks which ones:
+
+```bash
+export VLLM_TP_REPLICATION_PLAN=auto VLLM_TP_REPLICATION_PROBE=1
+export VLLM_TP_REPLICATION_SESSIONS=4 VLLM_TP_REPLICATION_ISL=2048 VLLM_TP_REPLICATION_OSL=256
+vllm serve <model> --tensor-parallel-size 2   # unchanged command
+```
+
+- With `VLLM_TP_REPLICATION_PROBE=1`, `vllm serve` first runs a probe on small copies of the same server, with the decoder cut to a few layers and the real weights of those layers. It starts the server twice to measure memory, then times decode and prefill steps with `vllm bench forward` in five variants: plain TP, TP without ShardQ, TP with the canonical top-k, both, and every layer replicated. The result is cached per server command (`VLLM_TP_REPLICATION_PROBE_RESULT`).
+- The plan spends the memory left after the plain-TP weights, the KV of `VLLM_TP_REPLICATION_SESSIONS` x `VLLM_TP_REPLICATION_SESSION_TOKENS` (default `max_model_len`), activations and the drafter. It replicates layers only if the gain per request (`ISL` prefill chunks plus `OSL / (1 + VLLM_TP_REPLICATION_SPEC_ACCEPT)` decode steps at `VLLM_TP_REPLICATION_DECODE_BS`) beats the fixed cost of replicating at all, measured against the better of TP with and without ShardQ. Otherwise the plan is empty.
+- An explicit plan names the layers instead: `VLLM_TP_REPLICATION_PLAN="dsa_attn:0-77"`. With the variable unset, the per-model switches apply unchanged.
+- Startup logs the budget, the plan and the replicated GiB per rank (`TP replication budget/plan:`).
+- So far only DSA models (DeepSeek-V3.2, GLM-5.x) read the plan; the probe runs on a single node.
 
 ## How it works
 

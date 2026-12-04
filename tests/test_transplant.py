@@ -13,15 +13,31 @@ import pytest
 from vllm_tp_replication import _transplant
 from vllm_tp_replication._patching import HookPointMissing
 from vllm_tp_replication.upstream.dsa import manifest as dsa
+from vllm_tp_replication.upstream.dsa_auto import manifest as dsa_auto
 from vllm_tp_replication.upstream.dsv41 import manifest as dsv41
 from vllm_tp_replication.upstream.minimax_m3 import manifest as minimax_m3
 
 MANIFESTS = {"dsa": dsa, "dsv41": dsv41, "minimax_m3": minimax_m3}
+# Applied after the DSA PR (conftest): its symbols win where both list one.
+LAYERED = {"dsa_auto": dsa_auto}
+
+
+def _overridden(feature: str, entry: dict) -> set[str]:
+    if feature in LAYERED:
+        return set()
+    return {
+        name
+        for layer in LAYERED.values()
+        for e in layer.ENTRIES
+        if e["module"] == entry["module"]
+        for name in e.get("symbols", {})
+    }
 
 
 def _entries():
-    for feature, manifest in MANIFESTS.items():
+    for feature, manifest in {**MANIFESTS, **LAYERED}.items():
         for entry in manifest.ENTRIES:
+            entry = {**entry, "skip": _overridden(feature, entry)}
             yield pytest.param(entry, id=f"{feature}:{entry['module']}")
 
 
@@ -34,6 +50,8 @@ def test_symbols_are_the_pull_request_version(entry):
         return
     pr = _transplant.symbol_sources((_transplant._PKG / entry["file"]).read_text())
     for name in entry["symbols"]:
+        if name in entry["skip"]:
+            continue
         owner, _, attr = name.rpartition(".")
         value = getattr(getattr(mod, owner), attr) if owner else getattr(mod, name)
         if not callable(value) or isinstance(value, type):

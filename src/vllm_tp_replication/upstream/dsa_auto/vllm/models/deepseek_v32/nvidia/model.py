@@ -1,0 +1,646 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import typing
+from collections.abc import Callable, Iterable
+from itertools import islice
+
+import regex as re
+import torch
+
+import vllm.envs as envs
+from vllm.config import VllmConfig
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
+from vllm.distributed.utils import get_pp_indices
+from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.layers import tp_replication_planner
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.fused_embed_norm import (
+    fused_embed_norm,
+    has_full_vocab_on_rank,
+    make_input_embedding,
+)
+from vllm.model_executor.layers.fused_moe import (
+    RoutedScaleMode,
+    fused_moe_make_expert_params_mapping,
+)
+from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.tp_replication import log_tp_replication
+from vllm.model_executor.layers.tp_replication_planner import should_replicate
+from vllm.model_executor.model_loader.weight_utils import (
+    default_weight_loader,
+    maybe_remap_kv_scale_name,
+)
+from vllm.model_executor.models.deepseek_v2 import (
+    DeepseekV2ForCausalLM,
+    DeepseekV2MLP,
+    DeepseekV2MoE,
+    get_spec_layer_idx_from_weight_name,
+)
+from vllm.model_executor.models.utils import (
+    PPMissingLayer,
+    compute_skip_topk_layers,
+    copy_pp_buffers,
+    is_pp_missing_parameter,
+    make_empty_intermediate_tensors_factory,
+    make_layers,
+    pp_topk_buffers,
+)
+from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
+from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
+    sp_all_gather,
+    sp_padding_mask,
+    sp_reduce_scatter,
+    sp_shard,
+)
+from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import (
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
+
+from .glm52_low_latency_gemm import enable_glm52_low_latency_gemm
+
+
+def _dsa_replication_supported(parallel_config) -> bool:
+    return not (
+        parallel_config.use_sequence_parallel_moe
+        or parallel_config.enable_expert_parallel
+        or parallel_config.decode_context_parallel_size > 1
+        or parallel_config.prefill_context_parallel_size > 1
+    )
+
+
+def _kv_bytes_per_token(
+    layer: torch.nn.Module, vllm_config: VllmConfig
+) -> tuple[int, int]:
+    """KV cache bytes per token of `layer`: (MLA latent, indexer keys)."""
+    mla = indexer = 0
+    for name, m in layer.named_modules():
+        if isinstance(m, AttentionLayerBase):
+            cfg = m.get_kv_cache_config(vllm_config)
+            if cfg is not None:
+                nbytes = cfg.spec.page_size_bytes // cfg.spec.block_size
+                if "indexer" in name:
+                    indexer += nbytes
+                else:
+                    mla += nbytes
+    return mla, indexer
+
+
+def _plan_dsa_attn_replication(
+    vllm_config: VllmConfig, first: "DeepseekV32DecoderLayer", end: int
+) -> None:
+    """Offer this PP stage's sparse-MLA layers after `first` to the planner.
+
+    `first` is built plain TP and sizes the rest: its shards give the extra bytes
+    of a replicated layer, and its caches the KV per token, which replication does
+    not change (the MLA latent is whole on every rank either way). Only layers
+    that build their own indexer (not in compute_skip_topk_layers) hold indexer
+    keys.
+    """
+    tp = get_tensor_model_parallel_world_size()
+    if (
+        tp == 1
+        or tp_replication_planner.mode() != "auto"
+        or not _dsa_replication_supported(vllm_config.parallel_config)
+    ):
+        return
+    attn = first.self_attn
+    shard = sum(
+        p.numel() * p.element_size()
+        for proj in (attn.kv_b_proj, attn.q_b_proj, attn.o_proj)
+        for p in proj.parameters()
+    )
+    start = first.layer_idx
+    mla, indexer = _kv_bytes_per_token(first, vllm_config)
+    shared_topk = compute_skip_topk_layers(vllm_config.model_config.hf_config)
+    # The loader builds the model under its activation dtype.
+    itemsize = torch.get_default_dtype().itemsize
+    sc = vllm_config.speculative_config
+    verify = 1 + (sc.num_speculative_tokens if sc is not None else 0)
+    ar_bytes = (
+        envs.VLLM_TP_REPLICATION_DECODE_BS * verify * first.hidden_size * itemsize
+    )
+    tp_replication_planner.plan_blocks(
+        [
+            tp_replication_planner.Block("dsa_attn", i, shard * (tp - 1), ar_bytes)
+            for i in range(start + 1, end)
+        ],
+        vllm_config,
+        mla * (end - start)
+        + indexer * sum(1 for i in range(start, end) if i not in shared_topk),
+        mla + indexer,
+    )
+
+
+_LAYER_IDX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def _beyond_built_layers(config, name: str) -> bool:
+    """Whether checkpoint weight `name` is in a layer this model does not build:
+    MTP layers, or every layer past a cut `num_hidden_layers`."""
+    m = _LAYER_IDX.search(name)
+    return m is not None and int(m.group(1)) >= config.num_hidden_layers
+
+
+def _disable_shardq(layers) -> None:
+    """Turn ShardQ off on every layer once any attention is replicated.
+
+    The MLA and indexer metadata builders enable ShardQ for a whole KV group if
+    any layer uses it, and replicated layers cannot read its token-sharded
+    layout: a mixed plan corrupts long prefills.
+    """
+    for layer in layers:
+        attn = layer.self_attn
+        attn.use_shardq = False
+        indexer_op = getattr(getattr(attn, "indexer", None), "indexer_op", None)
+        if indexer_op is not None:
+            indexer_op.k_cache.use_shardq = False
+
+
+class DeepseekV32DecoderLayer(torch.nn.Module):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        config=None,
+        topk_indices_buffer: torch.Tensor | None = None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
+    ) -> None:
+        super().__init__()
+
+        if config is None:
+            config = vllm_config.model_config.hf_config
+        quant_config = vllm_config.quant_config
+        parallel_config = vllm_config.parallel_config
+
+        self.hidden_size = config.hidden_size
+        moe_layer_freq = getattr(config, "moe_layer_freq", 1)
+        layer_idx = int(prefix.split(sep=".")[-1])
+        self.layer_idx = layer_idx
+        self.use_mha = False
+        self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        self.replicate_attn = should_replicate(
+            "dsa_attn", layer_idx, envs.VLLM_DSA_REPLICATE_ATTN
+        )
+        if self.replicate_attn:
+            # Nothing re-syncs ranks after a replicated block: autotune must agree.
+            from vllm.triton_utils.tp_synced_autotune import install
+
+            install()
+
+            # A sort fixes the order of the selected indices, not which ties
+            # the atomic top-k keeps: replicated ranks need the canonical set.
+            from vllm.model_executor.layers.canonical_topk import (
+                require_deterministic_sparse_topk,
+            )
+
+            require_deterministic_sparse_topk("VLLM_DSA_REPLICATE_ATTN")
+        if self.replicate_attn and not _dsa_replication_supported(parallel_config):
+            raise NotImplementedError(
+                "Replicated DSA attention is not supported with expert parallelism, "
+                "sequence-parallel MoE or decode/prefill context parallelism."
+            )
+
+        self.self_attn = DeepseekV32Attention(
+            vllm_config=vllm_config,
+            config=config,
+            prefix=f"{prefix}.self_attn",
+            topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
+            replicate=self.replicate_attn,
+        )
+
+        if (
+            config.n_routed_experts is not None
+            and layer_idx >= config.first_k_dense_replace
+            and layer_idx % moe_layer_freq == 0
+        ):
+            # Keep the MoE output un-reduced. Non-SP fuses its all-reduce into
+            # the next layer norm; SP keeps the token shard local.
+            self.mlp = DeepseekV2MoE(
+                config=config,
+                parallel_config=parallel_config,
+                quant_config=quant_config,
+                reduce_results=False,
+                prefix=f"{prefix}.mlp",
+                routed_scale_mode=RoutedScaleMode.ROUTER,
+            )
+        else:
+            self.mlp = DeepseekV2MLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                hidden_act=config.hidden_act,
+                quant_config=quant_config,
+                prefix=f"{prefix}.mlp",
+                reduce_results=False,
+                is_sequence_parallel=self.use_sequence_parallel,
+            )
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+        self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        attn_in: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        full_num_tokens = positions.shape[0]
+        use_sequence_parallel = (
+            self.use_sequence_parallel or hidden_states.shape[0] < full_num_tokens
+        )
+
+        if residual is None:
+            # First layer: hidden_states is the embedding (the residual).
+            residual = hidden_states
+            # ``attn_in`` is input_layernorm(embedding) already computed fused
+            # with the embedding gather; otherwise apply it here.
+            hidden_states = (
+                attn_in if attn_in is not None else self.input_layernorm(hidden_states)
+            )
+        elif use_sequence_parallel:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        else:
+            # The previous layer's MLP/MoE output is left un-reduced; fuse its
+            # all-reduce into this input_layernorm.
+            hidden_states, residual = fused_allreduce_rms_norm(
+                hidden_states, residual, self.input_layernorm
+            )
+        # self_attn's o_proj runs reduce_results=False; reduce before RMSNorm.
+        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        if use_sequence_parallel:
+            hidden_states = sp_reduce_scatter(hidden_states)
+            hidden_states, residual = self.post_attention_layernorm(
+                hidden_states, residual
+            )
+        elif self.replicate_attn and not self.self_attn.use_tp_path(
+            hidden_states.shape[0]
+        ):
+            # Replicated attention output is already complete on every rank.
+            hidden_states, residual = self.post_attention_layernorm(
+                hidden_states, residual
+            )
+        else:
+            hidden_states, residual = fused_allreduce_rms_norm(
+                hidden_states, residual, self.post_attention_layernorm
+            )
+
+        if use_sequence_parallel and not self.use_sequence_parallel:
+            # These MLP/expert weights retain their existing TP/EP layout.
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            hidden_states = self.mlp(hidden_states)
+            hidden_states = sp_reduce_scatter(hidden_states)
+        elif self.use_sequence_parallel and isinstance(self.mlp, DeepseekV2MoE):
+            hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
+        else:
+            hidden_states = self.mlp(hidden_states)
+        return hidden_states, residual
+
+
+class DeepseekV32Model(torch.nn.Module):
+    fall_back_to_pt_during_load = False
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        super().__init__()
+
+        config = vllm_config.model_config.hf_config
+        quant_config = vllm_config.quant_config
+        self.config = config
+        from vllm.platforms import current_platform
+
+        self.device = current_platform.device_type
+
+        self.vocab_size = config.vocab_size
+        parallel_config = vllm_config.parallel_config
+        self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        # DSA is always sparse (has index_topk); allocate the shared top-k
+        # buffer the indexer writes and the sparse MLA backend reads.
+        self.is_v32 = True
+        # On the model, not a local: the MTP proposer shares it with the draft.
+        self.topk_indices_buffer = torch.empty(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            config.index_topk,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        index_group_builder = SparseMLAIndexGroupBuilder(
+            self.topk_indices_buffer,
+            get_sparse_mla_index_group_max_rows(vllm_config),
+        )
+
+        if get_pp_group().is_first_rank:
+            self.embed_tokens = make_input_embedding(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=f"{prefix}.embed_tokens",
+                tie_word_embeddings=getattr(config, "tie_word_embeddings", False),
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
+        # The fused embed+norm gather needs the full table on-rank.
+        self.replicated_embed = has_full_vocab_on_rank(self.embed_tokens)
+
+        pp = get_pp_group()
+        stage_start, stage_end = get_pp_indices(
+            config.num_hidden_layers, pp.rank_in_group, pp.world_size
+        )
+
+        def build_layer(prefix: str) -> DeepseekV32DecoderLayer:
+            layer = DeepseekV32DecoderLayer(
+                vllm_config=vllm_config,
+                prefix=prefix,
+                topk_indices_buffer=self.topk_indices_buffer,
+                index_group_builder=index_group_builder,
+            )
+            if layer.layer_idx == stage_start:
+                _plan_dsa_attn_replication(vllm_config, layer, stage_end)
+            return layer
+
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            config.num_hidden_layers, build_layer, prefix=f"{prefix}.layers"
+        )
+        if any(
+            layer.replicate_attn
+            for layer in self.layers[self.start_layer : self.end_layer]
+        ):
+            log_tp_replication(
+                "sparse MLA attention",
+                self.layers[self.start_layer : self.end_layer],
+                ("self_attn",),
+                # Both are built whole in plain TP too.
+                skip=("wk_weights_proj", "fused_qkv_a_proj"),
+            )
+            _disable_shardq(self.layers[self.start_layer : self.end_layer])
+        speculative_config = vllm_config.speculative_config
+        # Preserve LoRA's global row mapping and auxiliary-state layouts.
+        self.shardq_sequence_parallel = (
+            parallel_config.pipeline_parallel_size == 1
+            and vllm_config.lora_config is None
+            and (
+                speculative_config is None
+                or not speculative_config.uses_aux_hidden_states
+            )
+            and not envs.VLLM_BATCH_INVARIANT
+            and all(layer.self_attn.use_shardq for layer in self.layers)
+        )
+        self.shardq_min_tokens = (
+            vllm_config.attention_config.sparse_mla_shard_q_min_tokens
+        )
+
+        if get_pp_group().is_last_rank:
+            self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        else:
+            self.norm = PPMissingLayer()
+        self.pp_buffers = pp_topk_buffers(
+            config, self.topk_indices_buffer, range(config.num_hidden_layers)
+        )
+        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+            ["hidden_states"], config.hidden_size, self.pp_buffers
+        )
+
+        self.aux_hidden_state_layers = tuple[int, ...]()
+        self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        full_num_tokens = positions.shape[0]
+        use_sequence_parallel = self.use_sequence_parallel or (
+            self.shardq_sequence_parallel
+            and is_sequence_parallel_active(
+                True, full_num_tokens, self.shardq_min_tokens
+            )
+        )
+        attn_in = None
+        if get_pp_group().is_first_rank:
+            if inputs_embeds is not None:
+                hidden_states = inputs_embeds
+            elif self.replicated_embed:
+                assert input_ids is not None
+                # Full table on-rank: gather the embedding and the first layer's
+                # input_layernorm in one launch. ``attn_in`` is the pre-normed
+                # attention input; ``hidden_states`` is the (residual) embedding.
+                hidden_states, attn_in = fused_embed_norm(
+                    input_ids,
+                    self.embed_tokens.weight,
+                    chain_weight=self.layers[self.start_layer].input_layernorm.weight,
+                    eps=self.config.rms_norm_eps,
+                )
+            else:
+                assert input_ids is not None
+                hidden_states = self.embed_input_ids(input_ids)
+        else:
+            assert intermediate_tensors is not None
+            hidden_states = intermediate_tensors["hidden_states"]
+            copy_pp_buffers(intermediate_tensors, self.pp_buffers)
+        # Later PP stages receive the TP-reduced residual stream, like an embedding.
+        residual = None
+
+        if use_sequence_parallel:
+            if (
+                self.use_sequence_parallel
+                and envs.VLLM_MOE_SKIP_PADDING
+                and is_forward_context_available()
+            ):
+                forward_context = get_forward_context()
+                forward_context.is_padding = sp_padding_mask(
+                    forward_context.is_padding, hidden_states
+                )
+            hidden_states = sp_shard(hidden_states)
+            if attn_in is not None:
+                attn_in = sp_shard(attn_in)
+
+        aux_hidden_states = []
+        for idx, layer in enumerate(
+            islice(self.layers, self.start_layer, self.end_layer),
+            start=self.start_layer,
+        ):
+            if idx in self.aux_hidden_state_layers:
+                aux_hidden_states.append(
+                    hidden_states if residual is None else hidden_states + residual
+                )
+            hidden_states, residual = layer(positions, hidden_states, residual, attn_in)
+            attn_in = None
+
+        if not get_pp_group().is_last_rank:
+            # PP send/recv needs full-token, TP-replicated tensors.
+            if self.use_sequence_parallel:
+                hidden_states = sp_all_gather(hidden_states + residual)
+                hidden_states = hidden_states[:full_num_tokens]
+            else:
+                hidden_states = residual + tensor_model_parallel_all_reduce(
+                    hidden_states
+                )
+            return IntermediateTensors(
+                {
+                    "hidden_states": hidden_states,
+                    **{k: v[:full_num_tokens] for k, v in self.pp_buffers.items()},
+                }
+            )
+
+        if use_sequence_parallel:
+            hidden_states, _ = self.norm(hidden_states, residual)
+            if aux_hidden_states:
+                hidden_size = hidden_states.shape[-1]
+                packed_hidden_states = torch.cat(
+                    [hidden_states, *aux_hidden_states], dim=-1
+                )
+                packed_hidden_states = sp_all_gather(packed_hidden_states)
+                packed_hidden_states = packed_hidden_states[:full_num_tokens]
+                hidden_states, *aux_hidden_states = packed_hidden_states.split(
+                    hidden_size, dim=-1
+                )
+            else:
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+        else:
+            hidden_states, _ = fused_allreduce_rms_norm(
+                hidden_states, residual, self.norm
+            )
+        if len(aux_hidden_states) > 0:
+            return hidden_states, aux_hidden_states
+        return hidden_states
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # DSA-only: MLA (fused_qkv_a_proj) + routed experts. No MHA (qkv_proj)
+        # or ROCm shared-expert-fusion paths.
+        stacked_params_mapping = [
+            ("gate_up_proj", "gate_proj", 0),
+            ("gate_up_proj", "up_proj", 1),
+            ("fused_qkv_a_proj", "q_a_proj", 0),
+            ("fused_qkv_a_proj", "kv_a_proj_with_mqa", 1),
+        ]
+        expert_params_mapping = fused_moe_make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="gate_proj",
+            ckpt_down_proj_name="down_proj",
+            ckpt_up_proj_name="up_proj",
+            num_experts=self.config.n_routed_experts,
+            num_redundant_experts=self.num_redundant_experts,
+        )
+
+        params_dict = dict(self.named_parameters())
+        loaded_params: set[str] = set()
+        for name, loaded_weight in weights:
+            if "rotary_emb.inv_freq" in name:
+                continue
+            if _beyond_built_layers(self.config, name):
+                continue
+            # MTP / nextn layers are loaded by the MTP model, not here.
+            if get_spec_layer_idx_from_weight_name(self.config, name) is not None:
+                continue
+
+            for param_name, weight_name, shard_id in stacked_params_mapping:
+                if weight_name not in name:
+                    continue
+                # Experts are handled below; skip here before the name rewrite.
+                if ("mlp.experts." in name) and name not in params_dict:
+                    continue
+                name_mapped = name.replace(weight_name, param_name)
+                if (
+                    param_name == "fused_qkv_a_proj"
+                ) and name_mapped not in params_dict:
+                    continue
+                name = name_mapped
+                if name.endswith(".bias") and name not in params_dict:
+                    continue
+                if is_pp_missing_parameter(name, self):
+                    continue
+                param = params_dict[name]
+                param.weight_loader(param, loaded_weight, shard_id)
+                break
+            else:
+                is_expert_weight = False
+                for mapping in expert_params_mapping:
+                    param_name, weight_name, expert_id, shard_id = mapping  # type: ignore[assignment]
+                    if weight_name not in name:
+                        continue
+                    is_expert_weight = True
+                    name_mapped = name.replace(weight_name, param_name)
+                    if is_pp_missing_parameter(name_mapped, self):
+                        continue
+                    param = params_dict[name_mapped]
+                    weight_loader = typing.cast(
+                        Callable[..., bool], param.weight_loader
+                    )
+                    success = weight_loader(
+                        param,
+                        loaded_weight,
+                        name_mapped,
+                        shard_id=shard_id,
+                        expert_id=expert_id,
+                        return_success=True,
+                    )
+                    if success:
+                        name = name_mapped
+                        break
+                else:
+                    if is_expert_weight:
+                        continue
+                    if name.endswith(".bias") and name not in params_dict:
+                        continue
+                    name = maybe_remap_kv_scale_name(name, params_dict)  # type: ignore[assignment]
+                    if name is None:
+                        continue
+                    if is_pp_missing_parameter(name, self):
+                        continue
+                    param = params_dict[name]
+                    loader = getattr(param, "weight_loader", default_weight_loader)
+                    loader(param, loaded_weight)
+            loaded_params.add(name)
+        return loaded_params
+
+
+class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
+    """DSA causal LM — DeepSeek V2/V3 orchestration with the DSA backbone.
+
+    Serves DeepSeek V3.2 and any architecture reusing DSA (e.g. GLM-5.2).
+    """
+
+    model_cls = DeepseekV32Model
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        self.packed_modules_mapping = {
+            **self.packed_modules_mapping,
+            "wk_weights_proj": ["wk", "weights_proj"],
+        }
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        if self.config.model_type == "glm_moe_dsa":
+            enable_glm52_low_latency_gemm(self, vllm_config.model_config.dtype)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        # Lets the loader skip those shards and tensors without reading them.
+        return _beyond_built_layers(self.config, name)
+
+    def set_moe_parameters(self):
+        # Same as the base, but keyed on the MoE block type rather than the
+        # decoder-layer type (DeepseekV32DecoderLayer is a plain nn.Module).
+        self.num_expert_groups = getattr(self.config, "n_group", 1)
+        self.moe_layers = []
+        self.moe_mlp_layers = []
+        example_moe = None
+        for layer in self.model.layers:
+            if isinstance(layer, PPMissingLayer):
+                continue
+            if isinstance(layer.mlp, DeepseekV2MoE):
+                example_moe = layer.mlp
+                self.moe_mlp_layers.append(layer.mlp)
+                self.moe_layers.append(layer.mlp.experts)
+        self.extract_moe_parameters(example_moe)

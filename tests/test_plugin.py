@@ -104,3 +104,25 @@ def test_qwen3_5_patch_is_idempotent():
     qwen3_5.apply()
     for m, cls in mlp.items():
         assert sys.modules[m].Qwen3NextMLP is cls
+
+
+def test_plan_layers_the_planner_on_the_dsa_pull_request(fresh, monkeypatch):
+    monkeypatch.delenv("VLLM_DSA_REPLICATE_ATTN", raising=False)
+    monkeypatch.setenv("VLLM_TP_REPLICATION_PLAN", "auto")
+    monkeypatch.setattr(plugin, "_ships", lambda module: False)
+    plugin.register()
+    assert fresh == [
+        "vllm_tp_replication.autotune_patch",
+        "vllm_tp_replication.topk_patch",
+        "vllm_tp_replication.models.dsa",
+        "vllm_tp_replication.models.dsa_auto",
+    ]
+
+
+def test_dsa_switch_alone_keeps_the_pull_request_version(fresh, monkeypatch):
+    monkeypatch.delenv("VLLM_TP_REPLICATION_PLAN", raising=False)
+    monkeypatch.setenv("VLLM_DSA_REPLICATE_ATTN", "1")
+    monkeypatch.setattr(plugin, "_ships", lambda module: False)
+    plugin.register()
+    assert "vllm_tp_replication.models.dsa_auto" not in fresh
+    assert fresh[-1] == "vllm_tp_replication.models.dsa"
