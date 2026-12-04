@@ -7,7 +7,14 @@ import pytest
 import torch
 
 from vllm_tp_replication import _envs, autotune_patch, topk_patch
-from vllm_tp_replication.models import deepseek_v41, dsa, dsa_auto, minimax_m3, qwen3_5
+from vllm_tp_replication.models import (
+    deepseek_v41,
+    dsa,
+    dsa_auto,
+    dsv41_auto,
+    minimax_m3,
+    qwen3_5,
+)
 
 _envs.register()
 autotune_patch.apply()
@@ -16,6 +23,7 @@ qwen3_5.apply()
 dsa.apply()
 dsa_auto.apply()
 deepseek_v41.apply()
+dsv41_auto.apply()
 minimax_m3.apply()
 
 

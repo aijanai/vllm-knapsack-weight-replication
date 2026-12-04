@@ -15,11 +15,12 @@ from vllm_tp_replication._patching import HookPointMissing
 from vllm_tp_replication.upstream.dsa import manifest as dsa
 from vllm_tp_replication.upstream.dsa_auto import manifest as dsa_auto
 from vllm_tp_replication.upstream.dsv41 import manifest as dsv41
+from vllm_tp_replication.upstream.dsv41_auto import manifest as dsv41_auto
 from vllm_tp_replication.upstream.minimax_m3 import manifest as minimax_m3
 
 MANIFESTS = {"dsa": dsa, "dsv41": dsv41, "minimax_m3": minimax_m3}
-# Applied after the DSA PR (conftest): its symbols win where both list one.
-LAYERED = {"dsa_auto": dsa_auto}
+# Applied after their PRs (conftest): their symbols win where both list one.
+LAYERED = {"dsa_auto": dsa_auto, "dsv41_auto": dsv41_auto}
 
 
 def _overridden(feature: str, entry: dict) -> set[str]:

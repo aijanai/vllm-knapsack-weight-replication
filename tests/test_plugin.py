@@ -115,7 +115,9 @@ def test_plan_layers_the_planner_on_the_dsa_pull_request(fresh, monkeypatch):
         "vllm_tp_replication.autotune_patch",
         "vllm_tp_replication.topk_patch",
         "vllm_tp_replication.models.dsa",
+        "vllm_tp_replication.models.deepseek_v41",
         "vllm_tp_replication.models.dsa_auto",
+        "vllm_tp_replication.models.dsv41_auto",
     ]
 
 

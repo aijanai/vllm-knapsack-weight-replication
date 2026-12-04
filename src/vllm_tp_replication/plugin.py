@@ -47,10 +47,16 @@ _FEATURES = (
         "models.minimax_m3",
     ),
     # The online planner (per-layer plans); not an upstream pull request.
+    # dsa_auto serves the planner modules, so it goes first.
     (
         "VLLM_TP_REPLICATION_PLAN",
         "vllm.model_executor.layers.tp_replication_planner",
         "models.dsa_auto",
+    ),
+    (
+        "VLLM_TP_REPLICATION_PLAN",
+        "vllm.model_executor.layers.tp_replication_planner",
+        "models.dsv41_auto",
     ),
 )
 
@@ -60,8 +66,13 @@ _NEEDS = {
     "VLLM_DSA_REPLICATE_ATTN": ("autotune_patch", "topk_patch"),
     "VLLM_DSV41_REPLICATE_MIXER": ("autotune_patch", "topk_patch"),
     "VLLM_MINIMAX_M3_REPLICATE_ATTN": ("autotune_patch",),
-    # Its DSA model code extends the DSA pull request's.
-    "VLLM_TP_REPLICATION_PLAN": ("autotune_patch", "topk_patch", "models.dsa"),
+    # Its model code extends the DSA and DeepSeek-V4.1 pull requests'.
+    "VLLM_TP_REPLICATION_PLAN": (
+        "autotune_patch",
+        "topk_patch",
+        "models.dsa",
+        "models.deepseek_v41",
+    ),
 }
 
 
