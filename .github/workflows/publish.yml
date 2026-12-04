@@ -13,10 +13,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.ref || github.ref }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: python -m pip install build twine && python -m build
@@ -26,7 +26,7 @@ jobs:
           tag="${{ github.event.inputs.ref || github.ref_name }}"
           version=$(python -c "import sys; sys.path.insert(0, 'src'); import vllm_tp_replication as m; print(m.__version__)")
           test "$tag" = "v$version" || { echo "tag $tag != v$version"; exit 1; }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -38,7 +38,7 @@ jobs:
     permissions:
       id-token: write  # trusted publishing: no PyPI token stored in the repo
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
