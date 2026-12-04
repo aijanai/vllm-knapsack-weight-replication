@@ -110,12 +110,19 @@ def _count_kernel(
     """Per (row, block): candidates above the threshold key and tied with it."""
     row = tl.program_id(0)
     blk = tl.program_id(1)
+    base = counts_ptr + (row * num_blocks + blk) * 2
+    row_end = tl.load(row_ends_ptr + row)
+    # The grid spans max_model_len (fixed under CUDA graphs): past the row's
+    # end there is nothing to read, only zero counts to leave.
+    if blk * BLOCK >= row_end:
+        tl.store(base, 0)
+        tl.store(base + 1, 0)
+        return
     cols = blk * BLOCK + tl.arange(0, BLOCK)
-    in_row = cols < tl.load(row_ends_ptr + row)
+    in_row = cols < row_end
     x = tl.load(logits_ptr + row * stride_row + cols, mask=in_row, other=0.0)
     key = _key(x)
     t = tl.load(thresh_ptr + row)
-    base = counts_ptr + (row * num_blocks + blk) * 2
     tl.store(base, tl.sum((in_row & (key > t)).to(tl.int32), 0))
     tl.store(base + 1, tl.sum((in_row & (key == t)).to(tl.int32), 0))
 
@@ -148,6 +155,9 @@ def _write_kernel(
             tl.full([K_POW2], -1, tl.int32),
             mask=(slots >= num_valid) & (slots < K),
         )
+    row_end = tl.load(row_ends_ptr + row)
+    if blk * BLOCK >= row_end:
+        return
     # Counts of the whole row and of the blocks before this one.
     b = tl.arange(0, NB_POW2)
     in_range = b < num_blocks
@@ -160,7 +170,7 @@ def _write_kernel(
     tied_before = tl.sum(tl.where(before, tied_b, 0), 0)
 
     cols = blk * BLOCK + tl.arange(0, BLOCK)
-    in_row = cols < tl.load(row_ends_ptr + row)
+    in_row = cols < row_end
     x = tl.load(logits_ptr + row * stride_row + cols, mask=in_row, other=0.0)
     key = _key(x)
     t = tl.load(thresh_ptr + row)
