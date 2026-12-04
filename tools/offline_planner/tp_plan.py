@@ -18,53 +18,53 @@ import knapsack as K
 # Per model: plan name -> (env assignment, predicate over (block name, layer kind) choosing replicated blocks).
 PLANS = {
     "nvidia--GLM-5.3-Flash-NVFP4": {
-        "none": ("VLLM_GLM5NEXT_REPLICATE_MIXER=0", lambda b, kind: False),
+        "none": ("VLLM_KNAPSACK_GLM5NEXT_MIXER=0", lambda b, kind: False),
         "mla": (
-            "VLLM_GLM5NEXT_REPLICATE_MIXER=mla",
+            "VLLM_KNAPSACK_GLM5NEXT_MIXER=mla",
             lambda b, kind: b.endswith(".mixer") and kind == "mla",
         ),
         "kda": (
-            "VLLM_GLM5NEXT_REPLICATE_MIXER=kda",
+            "VLLM_KNAPSACK_GLM5NEXT_MIXER=kda",
             lambda b, kind: b.endswith(".mixer") and kind == "kda",
         ),
         "all": (
-            "VLLM_GLM5NEXT_REPLICATE_MIXER=all",
+            "VLLM_KNAPSACK_GLM5NEXT_MIXER=all",
             lambda b, kind: b.endswith(".mixer"),
         ),
     },
     "MiniMaxAI--MiniMax-M3.1-Flash": {
-        "none": ("VLLM_MINIMAX_M3_REPLICATE_ATTN=0", lambda b, kind: False),
+        "none": ("VLLM_KNAPSACK_MINIMAX_M3_ATTN=0", lambda b, kind: False),
         "attn": (
-            "VLLM_MINIMAX_M3_REPLICATE_ATTN=1",
+            "VLLM_KNAPSACK_MINIMAX_M3_ATTN=1",
             lambda b, kind: b.endswith(".mixer"),
         ),
     },
     "local-inference-lab--Qwen3.8-Flash-Next-NVFP4": {
-        "none": ("VLLM_QWEN4EXP_REPLICATE_MIXER=0", lambda b, kind: False),
+        "none": ("VLLM_KNAPSACK_QWEN4EXP_MIXER=0", lambda b, kind: False),
         "mixer": (
-            "VLLM_QWEN4EXP_REPLICATE_MIXER=1",
+            "VLLM_KNAPSACK_QWEN4EXP_MIXER=1",
             lambda b, kind: b.endswith(".mixer"),
         ),
     },
     "nvidia--NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4": {
-        "none": ("VLLM_NEMOTRON_H_REPLICATE_MIXER=0", lambda b, kind: False),
+        "none": ("VLLM_KNAPSACK_NEMOTRON_H_MIXER=0", lambda b, kind: False),
         "mixer": (
-            "VLLM_NEMOTRON_H_REPLICATE_MIXER=1",
+            "VLLM_KNAPSACK_NEMOTRON_H_MIXER=1",
             lambda b, kind: kind in ("mamba", "attn"),
         ),
     },
     "nvidia--DeepSeek-V4.1-Flash-1017-NVFP4": {
-        "none": ("VLLM_DSV41_REPLICATE_MIXER=0", lambda b, kind: False),
-        "mixer": ("VLLM_DSV41_REPLICATE_MIXER=1", lambda b, kind: b.endswith(".mixer")),
+        "none": ("VLLM_KNAPSACK_DSV41_MIXER=0", lambda b, kind: False),
+        "mixer": ("VLLM_KNAPSACK_DSV41_MIXER=1", lambda b, kind: b.endswith(".mixer")),
     },
     "nvidia--Qwen3.8-27B-NVFP4": {
-        "none": ("VLLM_QWEN3_5_REPLICATE_FFN=0", lambda b, kind: False),
-        "ffn": ("VLLM_QWEN3_5_REPLICATE_FFN=1", lambda b, kind: b.endswith(".ffn")),
+        "none": ("VLLM_KNAPSACK_QWEN3_5_FFN=0", lambda b, kind: False),
+        "ffn": ("VLLM_KNAPSACK_QWEN3_5_FFN=1", lambda b, kind: b.endswith(".ffn")),
     },
     "meta-models--Muse-Spark-Open-816B-A42B-NVFP4": {
-        "none": ("VLLM_MUSE_SPARK_REPLICATE_ATTN=0", lambda b, kind: False),
+        "none": ("VLLM_KNAPSACK_MUSE_SPARK_ATTN=0", lambda b, kind: False),
         "attn": (
-            "VLLM_MUSE_SPARK_REPLICATE_ATTN=1",
+            "VLLM_KNAPSACK_MUSE_SPARK_ATTN=1",
             lambda b, kind: b.endswith(".mixer"),
         ),
     },

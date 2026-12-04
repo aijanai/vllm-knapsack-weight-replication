@@ -21,7 +21,7 @@ def main() -> None:
     names = set(zipfile.ZipFile(wheel).namelist())
     expected = {
         str(p.relative_to(SRC))
-        for p in (SRC / "vllm_tp_replication").rglob("*.py")
+        for p in (SRC / "vllm_knapsack_weight_replication").rglob("*.py")
         if "__pycache__" not in p.parts
     }
     missing = sorted(expected - names)

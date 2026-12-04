@@ -7,8 +7,8 @@ import sys
 
 import pytest
 
-from vllm_tp_replication import _patching, plugin
-from vllm_tp_replication.models import qwen3_5
+from vllm_knapsack_weight_replication import _patching, plugin
+from vllm_knapsack_weight_replication.models import qwen3_5
 
 FLAGS = ("VLLM_TRITON_SYNC_AUTOTUNE_TP", "VLLM_DETERMINISTIC_SPARSE_TOPK", qwen3_5.FLAG)
 
@@ -38,8 +38,8 @@ def test_replication_switch_brings_its_base(fresh, monkeypatch):
     monkeypatch.setattr(plugin, "_ships", lambda module: False)
     plugin.register()
     assert fresh == [
-        "vllm_tp_replication.autotune_patch",
-        "vllm_tp_replication.models.qwen3_5",
+        "vllm_knapsack_weight_replication.autotune_patch",
+        "vllm_knapsack_weight_replication.models.qwen3_5",
     ]
 
 
@@ -55,7 +55,7 @@ def test_loaded_twice_applies_once(fresh, monkeypatch):
     monkeypatch.setattr(plugin, "_ships", lambda module: False)
     plugin.register()
     plugin.register()
-    assert fresh == ["vllm_tp_replication.topk_patch"]
+    assert fresh == ["vllm_knapsack_weight_replication.topk_patch"]
 
 
 def test_wrappers_apply_once_each():
@@ -91,7 +91,7 @@ def test_qwen3_5_mlp_is_whole_under_the_switch(monkeypatch, module, on):
         monkeypatch.delenv(qwen3_5.FLAG, raising=False)
     mod = importlib.import_module(module)
     cls = mod.Qwen3NextMLP
-    assert cls._vllm_tp_replication_mlp
+    assert cls._vllm_knapsack_mlp
     seen = {}
     base = cls.__mro__[1]
     monkeypatch.setattr(base, "__init__", lambda self, *a, **kw: seen.update(kw))
@@ -107,24 +107,24 @@ def test_qwen3_5_patch_is_idempotent():
 
 
 def test_plan_layers_the_planner_on_the_dsa_pull_request(fresh, monkeypatch):
-    monkeypatch.delenv("VLLM_DSA_REPLICATE_ATTN", raising=False)
-    monkeypatch.setenv("VLLM_TP_REPLICATION_PLAN", "auto")
+    monkeypatch.delenv("VLLM_KNAPSACK_DSA_ATTN", raising=False)
+    monkeypatch.setenv("VLLM_KNAPSACK_PLAN", "auto")
     monkeypatch.setattr(plugin, "_ships", lambda module: False)
     plugin.register()
     assert fresh == [
-        "vllm_tp_replication.autotune_patch",
-        "vllm_tp_replication.topk_patch",
-        "vllm_tp_replication.models.dsa",
-        "vllm_tp_replication.models.deepseek_v41",
-        "vllm_tp_replication.models.dsa_auto",
-        "vllm_tp_replication.models.dsv41_auto",
+        "vllm_knapsack_weight_replication.autotune_patch",
+        "vllm_knapsack_weight_replication.topk_patch",
+        "vllm_knapsack_weight_replication.models.dsa",
+        "vllm_knapsack_weight_replication.models.deepseek_v41",
+        "vllm_knapsack_weight_replication.models.dsa_auto",
+        "vllm_knapsack_weight_replication.models.dsv41_auto",
     ]
 
 
 def test_dsa_switch_alone_keeps_the_pull_request_version(fresh, monkeypatch):
-    monkeypatch.delenv("VLLM_TP_REPLICATION_PLAN", raising=False)
-    monkeypatch.setenv("VLLM_DSA_REPLICATE_ATTN", "1")
+    monkeypatch.delenv("VLLM_KNAPSACK_PLAN", raising=False)
+    monkeypatch.setenv("VLLM_KNAPSACK_DSA_ATTN", "1")
     monkeypatch.setattr(plugin, "_ships", lambda module: False)
     plugin.register()
-    assert "vllm_tp_replication.models.dsa_auto" not in fresh
-    assert fresh[-1] == "vllm_tp_replication.models.dsa"
+    assert "vllm_knapsack_weight_replication.models.dsa_auto" not in fresh
+    assert fresh[-1] == "vllm_knapsack_weight_replication.models.dsa"

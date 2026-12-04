@@ -1,4 +1,4 @@
-# vllm-tp-replication
+# vllm-knapsack-weight-replication
 
 TP block replication for vLLM. Under tensor parallelism every attention or MLP block ends with an all-reduce. On slow links between GPUs (PCIe, Ethernet between nodes) those all-reduces dominate the step. Replication keeps chosen blocks whole on every TP rank: each rank computes the block's full output, so the all-reduce after it disappears, at the cost of the block's weights on every rank. The method, the measurements and where it does not help are in the RFC, vllm-project/vllm#66873.
 
@@ -7,12 +7,24 @@ This package carries the code of the vLLM pull requests as a vLLM general plugin
 ## Use
 
 ```bash
-pip install vllm-tp-replication              # inside the vLLM environment or image
-export VLLM_QWEN3_5_REPLICATE_FFN=1          # pick a replication switch (table below)
+pip install vllm-knapsack-weight-replication          # inside the vLLM environment or image
+export VLLM_KNAPSACK_QWEN3_5_FFN=1                     # pick a replication switch (table below)
 vllm serve Qwen/Qwen3.5-27B --tensor-parallel-size 4   # unchanged command
 ```
 
 With no switch set the plugin does nothing.
+
+Formerly `vllm-tp-replication`: the module is now `vllm_knapsack_weight_replication`, and the replication switches and planner knobs moved from `VLLM_TP_REPLICATION_*` and `VLLM_<MODEL>_REPLICATE_*` to `VLLM_KNAPSACK_*`, the same names as in the pull requests. `VLLM_TRITON_SYNC_AUTOTUNE_TP` and `VLLM_DETERMINISTIC_SPARSE_TOPK` keep their names.
+
+## Where it fits
+
+Replication pays off where tensor parallelism has to cross a slow link, and that is the setup it is built for:
+
+- Several DGX Stations (one GB300 each) serving one model with TP across the machines, over their network links.
+- Several multi-GPU nodes, for example 4 GPUs per node, with TP spanning the nodes: the all-reduces cross the node boundary on every layer, and replicating the blocks the planner picks removes them.
+- GPUs in one box without a fast interconnect (PCIe only).
+
+On NVLink-connected GPUs inside one node the all-reduce is cheap and replication rarely helps; the online planner returns an empty plan whenever replication does not beat plain TP.
 
 ## What is in it
 
@@ -20,32 +32,32 @@ With no switch set the plugin does nothing.
 | --- | --- | --- |
 | `VLLM_TRITON_SYNC_AUTOTUNE_TP` | vllm-project/vllm#66526: every TP rank adopts rank 0's Triton autotune choice | ported |
 | `VLLM_DETERMINISTIC_SPARSE_TOPK` | vllm-project/vllm#67044: canonical sparse-indexer top-k, the same set and order on every rank | ported |
-| `VLLM_QWEN3_5_REPLICATE_FFN` | vllm-project/vllm#67285: dense Qwen3.5 keeps every MLP whole | ported |
-| `VLLM_MINIMAX_M3_REPLICATE_ATTN` | vllm-project/vllm#66378: MiniMax-M3 keeps every attention layer whole | ported |
-| `VLLM_DSA_REPLICATE_ATTN` (+ `VLLM_DSA_REPLICATE_ATTN_MIN_TOKENS`) | vllm-project/vllm#66867: DSA (DeepSeek-V3.2, GLM-5.x) keeps every sparse-MLA layer whole; small steps can run head-sharded | ported |
+| `VLLM_KNAPSACK_QWEN3_5_FFN` | vllm-project/vllm#67285: dense Qwen3.5 keeps every MLP whole | ported |
+| `VLLM_KNAPSACK_MINIMAX_M3_ATTN` | vllm-project/vllm#66378: MiniMax-M3 keeps every attention layer whole | ported |
+| `VLLM_KNAPSACK_DSA_ATTN` (+ `VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS`) | vllm-project/vllm#66867: DSA (DeepSeek-V3.2, GLM-5.x) keeps every sparse-MLA layer whole; small steps can run head-sharded | ported |
 | GLM-5.x-Next KDA and MLA mixers | vllm-project/vllm#66868 | to do |
-| `VLLM_DSV41_REPLICATE_MIXER` | vllm-project/vllm#66869: DeepSeek-V4.1 keeps every attention layer whole | ported |
+| `VLLM_KNAPSACK_DSV41_MIXER` | vllm-project/vllm#66869: DeepSeek-V4.1 keeps every attention layer whole | ported |
 | Qwen4Exp GDN and QSA mixers | vllm-project/vllm#66870 | to do |
 | Muse Spark attention | vllm-project/vllm#66871 | to do |
 | NemotronH Mamba2 and attention mixers | vllm-project/vllm#66872 | to do |
-| `VLLM_TP_REPLICATION_PLAN` | Online planner (this package, not a pull request): per-layer plans, picked at startup from a probe and a memory budget | DSA models, DeepSeek-V4.1 |
+| `VLLM_KNAPSACK_PLAN` | Online planner (this package, not a pull request): per-layer plans, picked at startup from a probe and a memory budget | DSA models, DeepSeek-V4.1 |
 
 A replication switch installs what it needs underneath: the synced autotune for every model, and the canonical top-k for the sparse-attention models. Without them the ranks of a replicated block drift apart in the last bits, and nothing re-syncs them.
 
 ## Online planner
 
-Instead of replicating every layer, `VLLM_TP_REPLICATION_PLAN` picks which ones:
+Instead of replicating every layer, `VLLM_KNAPSACK_PLAN` picks which ones:
 
 ```bash
-export VLLM_TP_REPLICATION_PLAN=auto VLLM_TP_REPLICATION_PROBE=1
-export VLLM_TP_REPLICATION_SESSIONS=4 VLLM_TP_REPLICATION_ISL=2048 VLLM_TP_REPLICATION_OSL=256
+export VLLM_KNAPSACK_PLAN=auto VLLM_KNAPSACK_PROBE=1
+export VLLM_KNAPSACK_SESSIONS=4 VLLM_KNAPSACK_ISL=2048 VLLM_KNAPSACK_OSL=256
 vllm serve <model> --tensor-parallel-size 2   # unchanged command
 ```
 
-- With `VLLM_TP_REPLICATION_PROBE=1`, `vllm serve` first runs a probe on small copies of the same server, with the decoder cut to a few layers and the real weights of those layers. It starts the server twice to measure memory, then times decode and prefill steps with `vllm bench forward` in five variants: plain TP, TP without ShardQ, TP with the canonical top-k, both, and every layer replicated. The result is cached per server command (`VLLM_TP_REPLICATION_PROBE_RESULT`).
-- The plan spends the memory left after the plain-TP weights, the KV of `VLLM_TP_REPLICATION_SESSIONS` x `VLLM_TP_REPLICATION_SESSION_TOKENS` (default `max_model_len`), activations and the drafter. It replicates layers only if the gain per request (`ISL` prefill chunks plus `OSL / (1 + VLLM_TP_REPLICATION_SPEC_ACCEPT)` decode steps at `VLLM_TP_REPLICATION_DECODE_BS`) beats the fixed cost of replicating at all, measured against the better of TP with and without ShardQ. Otherwise the plan is empty.
-- With `VLLM_TP_REPLICATION_KV_OFFLOAD_GIB` (host RAM per rank for KV, as given to the server's KV offloading), the plan may also push the KV of idle sessions (all but `DECODE_BS` of the `SESSIONS`) to host RAM to replicate more. Each byte is charged its reload: a resumed request finds its KV on the host with probability spilled / idle KV, and reloads it at the measured host-to-device bandwidth. So the plan weighs replication against plain TP with every session's KV on the GPU.
-- An explicit plan names the layers instead: `VLLM_TP_REPLICATION_PLAN="dsa_attn:0-77"` (DSA attention) or `"dsv41_mixer:0-60"` (the DeepSeek-V4.1 attention mixer); `*` matches either. With the variable unset, the per-model switches apply unchanged.
+- With `VLLM_KNAPSACK_PROBE=1`, `vllm serve` first runs a probe on small copies of the same server, with the decoder cut to a few layers and the real weights of those layers. It starts the server twice to measure memory, then times decode and prefill steps with `vllm bench forward` in five variants: plain TP, TP without ShardQ, TP with the canonical top-k, both, and every layer replicated. The result is cached per server command (`VLLM_KNAPSACK_PROBE_RESULT`).
+- The plan spends the memory left after the plain-TP weights, the KV of `VLLM_KNAPSACK_SESSIONS` x `VLLM_KNAPSACK_SESSION_TOKENS` (default `max_model_len`), activations and the drafter. It replicates layers only if the gain per request (`ISL` prefill chunks plus `OSL / (1 + VLLM_KNAPSACK_SPEC_ACCEPT)` decode steps at `VLLM_KNAPSACK_DECODE_BS`) beats the fixed cost of replicating at all, measured against the better of TP with and without ShardQ. Otherwise the plan is empty.
+- With `VLLM_KNAPSACK_KV_OFFLOAD_GIB` (host RAM per rank for KV, as given to the server's KV offloading), the plan may also push the KV of idle sessions (all but `DECODE_BS` of the `SESSIONS`) to host RAM to replicate more. Each byte is charged its reload: a resumed request finds its KV on the host with probability spilled / idle KV, and reloads it at the measured host-to-device bandwidth. So the plan weighs replication against plain TP with every session's KV on the GPU.
+- An explicit plan names the layers instead: `VLLM_KNAPSACK_PLAN="dsa_attn:0-77"` (DSA attention) or `"dsv41_mixer:0-60"` (the DeepSeek-V4.1 attention mixer); `*` matches either. With the variable unset, the per-model switches apply unchanged.
 - Startup logs the budget, the plan and the replicated GiB per rank (`TP replication budget/plan:`).
 - DSA models (DeepSeek-V3.2, GLM-5.x) and DeepSeek-V4.1 read the plan; the probe runs on a single node. Under a DeepSeek-V4.1 plan the attention class is the one that serves the sharded layers, and the specialized decode (`decode_backend=latency_specialized`) is off.
 - MiniMax-M3 does not read the plan yet: its indexer and KV layout are set for the whole model by the switch, so a per-layer plan needs changes beyond the model file.
@@ -75,7 +87,7 @@ pip install -e '.[test]'
 pytest tests
 ```
 
-Validated so far: the tests above on an RTX 4090 (86 passed; 2 skipped, which need SM90+), including the DSA and MiniMax-M3 pull requests' own tests and the transplant checks, and a serve smoke test with Qwen3.5-0.8B. Without the patches, the top-k tests fail (negative control). Multi-GPU runs, where replication actually matters, are still to be done.
+Validated so far: the tests above on an RTX 4090 (86 passed; 2 skipped, which need SM90+), including the DSA and MiniMax-M3 pull requests' own tests and the transplant checks, and a serve smoke test with Qwen3.5-0.8B. Without the patches, the top-k tests fail (negative control). Measurements of the method on multi-node setups are in the RFC; end-to-end runs of the plugin itself on them are in progress.
 
 ## License
 
@@ -83,4 +95,4 @@ Apache-2.0, like vLLM.
 
 ## Releases
 
-Pushing a GitHub release whose tag is `v<version>` (the `__version__` in `src/vllm_tp_replication/__init__.py`) publishes the wheel and sdist to PyPI through trusted publishing: no PyPI token is stored in the repository. The workflow refuses a tag that does not match the version, and checks that the wheel carries every file the plugin loads.
+Pushing a GitHub release whose tag is `v<version>` (the `__version__` in `src/vllm_knapsack_weight_replication/__init__.py`) publishes the wheel and sdist to PyPI through trusted publishing: no PyPI token is stored in the repository. The workflow refuses a tag that does not match the version, and checks that the wheel carries every file the plugin loads.

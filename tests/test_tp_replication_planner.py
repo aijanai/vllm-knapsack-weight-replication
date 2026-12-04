@@ -79,7 +79,7 @@ def plan_env(monkeypatch):
     monkeypatch.setattr(P, "_budget_used", 0)
 
     def set_plan(value: str):
-        monkeypatch.setenv("VLLM_TP_REPLICATION_PLAN", value)
+        monkeypatch.setenv("VLLM_KNAPSACK_PLAN", value)
 
     return set_plan
 
@@ -120,8 +120,8 @@ def test_plan_blocks_auto_single_rank_is_a_noop(dist_init, plan_env, monkeypatch
 
 @requires_cuda
 def test_memory_budget_from_sessions(monkeypatch):
-    monkeypatch.setenv("VLLM_TP_REPLICATION_SESSIONS", "8")
-    monkeypatch.setenv("VLLM_TP_REPLICATION_SESSION_TOKENS", "131072")
+    monkeypatch.setenv("VLLM_KNAPSACK_SESSIONS", "8")
+    monkeypatch.setenv("VLLM_KNAPSACK_SESSION_TOKENS", "131072")
     monkeypatch.setattr(P, "checkpoint_bytes", lambda mc: 400 * GiB)
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(resolved_gpu_memory_utilization=0.9),
@@ -136,15 +136,15 @@ def test_memory_budget_from_sessions(monkeypatch):
     kv = 8 * 131072 * 612 * 78
     act = (P.ACT_FIXED_GIB + P.ACT_PER_KTOK_GIB * 8) * GiB
     assert budget == max(int(total * 0.9 - 100 * GiB - kv - act), 0)
-    monkeypatch.setenv("VLLM_TP_REPLICATION_SESSIONS", "0")
-    monkeypatch.setenv("VLLM_TP_REPLICATION_BUDGET_GIB", "3")
+    monkeypatch.setenv("VLLM_KNAPSACK_SESSIONS", "0")
+    monkeypatch.setenv("VLLM_KNAPSACK_BUDGET_GIB", "3")
     assert P.memory_budget(vllm_config, 612 * 78) == 3 * GiB
 
 
 def test_memory_budget_arithmetic(monkeypatch):
     """Same as above without a GPU: fixed device size, budget can go positive."""
-    monkeypatch.setenv("VLLM_TP_REPLICATION_SESSIONS", "2")
-    monkeypatch.setenv("VLLM_TP_REPLICATION_SESSION_TOKENS", "0")
+    monkeypatch.setenv("VLLM_KNAPSACK_SESSIONS", "2")
+    monkeypatch.setenv("VLLM_KNAPSACK_SESSION_TOKENS", "0")
     monkeypatch.setattr(P, "checkpoint_bytes", lambda mc: 80 * GiB)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(
@@ -235,7 +235,7 @@ def test_apply_probe_result(tmp_path, monkeypatch):
             )
         )
     )
-    monkeypatch.setenv("VLLM_TP_REPLICATION_PROBE_RESULT", str(path))
+    monkeypatch.setenv("VLLM_KNAPSACK_PROBE_RESULT", str(path))
     cal = _cal()
     P.apply_probe(cal, vc)
     assert cal.act_peak_bytes == 6 * GiB
@@ -275,9 +275,9 @@ def test_probe_bench_args_keep_engine_options_only():
 
 
 def test_probe_gains_count_accepted_draft_tokens(monkeypatch):
-    monkeypatch.setenv("VLLM_TP_REPLICATION_ISL", "8192")
-    monkeypatch.setenv("VLLM_TP_REPLICATION_OSL", "10")
-    monkeypatch.setenv("VLLM_TP_REPLICATION_SPEC_ACCEPT", "1.5")
+    monkeypatch.setenv("VLLM_KNAPSACK_ISL", "8192")
+    monkeypatch.setenv("VLLM_KNAPSACK_OSL", "10")
+    monkeypatch.setenv("VLLM_KNAPSACK_SPEC_ACCEPT", "1.5")
     monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
     cal = _cal()
     P._apply_probe_gains(cal, _probe_result(verify_tokens=4), _vllm_config())
@@ -384,7 +384,7 @@ def _probe_result(**over):
 
 
 def test_probe_gains_per_decode_step(monkeypatch):
-    for k in ("VLLM_TP_REPLICATION_ISL", "VLLM_TP_REPLICATION_OSL"):
+    for k in ("VLLM_KNAPSACK_ISL", "VLLM_KNAPSACK_OSL"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
     cal = _cal()
@@ -395,8 +395,8 @@ def test_probe_gains_per_decode_step(monkeypatch):
 
 
 def test_probe_gains_per_request(monkeypatch):
-    monkeypatch.setenv("VLLM_TP_REPLICATION_ISL", "8192")
-    monkeypatch.setenv("VLLM_TP_REPLICATION_OSL", "10")
+    monkeypatch.setenv("VLLM_KNAPSACK_ISL", "8192")
+    monkeypatch.setenv("VLLM_KNAPSACK_OSL", "10")
     monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
     cal = _cal()
     P._apply_probe_gains(cal, _probe_result(), _vllm_config())
@@ -406,7 +406,7 @@ def test_probe_gains_per_request(monkeypatch):
 
 
 def test_probe_no_fixed_cost_when_canonical_is_forced(monkeypatch):
-    for k in ("VLLM_TP_REPLICATION_ISL", "VLLM_TP_REPLICATION_OSL"):
+    for k in ("VLLM_KNAPSACK_ISL", "VLLM_KNAPSACK_OSL"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "1")
     cal = _cal()
@@ -415,8 +415,8 @@ def test_probe_no_fixed_cost_when_canonical_is_forced(monkeypatch):
 
 
 def test_probe_gains_price_shardq_loss(monkeypatch):
-    monkeypatch.setenv("VLLM_TP_REPLICATION_ISL", "8192")
-    monkeypatch.setenv("VLLM_TP_REPLICATION_OSL", "10")
+    monkeypatch.setenv("VLLM_KNAPSACK_ISL", "8192")
+    monkeypatch.setenv("VLLM_KNAPSACK_OSL", "10")
     monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
     r = _probe_result()
     r["step_s"]["tpdet_noshardq"] = [1.10e-3] * 3
@@ -477,8 +477,8 @@ def test_draft_memory_of_mtp_layers():
 
 
 def test_probe_compares_with_plain_tp_without_shardq_when_it_loses(monkeypatch):
-    monkeypatch.setenv("VLLM_TP_REPLICATION_ISL", "8192")
-    monkeypatch.setenv("VLLM_TP_REPLICATION_OSL", "0")
+    monkeypatch.setenv("VLLM_KNAPSACK_ISL", "8192")
+    monkeypatch.setenv("VLLM_KNAPSACK_OSL", "0")
     monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
     r = _probe_result()
     # Cross-node pair: ShardQ costs 20 ms of a 117 ms chunk.
@@ -513,10 +513,10 @@ def test_spill_buys_layers_only_when_reloads_cost_less():
 
 
 def test_kv_spill_prices_reloads_of_idle_sessions(monkeypatch):
-    monkeypatch.setenv("VLLM_TP_REPLICATION_KV_OFFLOAD_GIB", "8")
-    monkeypatch.setenv("VLLM_TP_REPLICATION_SESSIONS", "10")
-    monkeypatch.setenv("VLLM_TP_REPLICATION_DECODE_BS", "2")
-    monkeypatch.delenv("VLLM_TP_REPLICATION_OSL", raising=False)
+    monkeypatch.setenv("VLLM_KNAPSACK_KV_OFFLOAD_GIB", "8")
+    monkeypatch.setenv("VLLM_KNAPSACK_SESSIONS", "10")
+    monkeypatch.setenv("VLLM_KNAPSACK_DECODE_BS", "2")
+    monkeypatch.delenv("VLLM_KNAPSACK_OSL", raising=False)
     monkeypatch.setattr(P, "_assumed", {"kv_bytes": 20 * GiB, "tokens": 1})
     monkeypatch.setattr(P, "_objective", "request (1 prefill chunks + 256 steps)")
     cal = _cal()
@@ -528,11 +528,11 @@ def test_kv_spill_prices_reloads_of_idle_sessions(monkeypatch):
     # Per decode step, OSL converts it; without OSL it is not modeled.
     monkeypatch.setattr(P, "_objective", "decode step")
     assert P.kv_spill(cal) == (0, 0.0)
-    monkeypatch.setenv("VLLM_TP_REPLICATION_OSL", "256")
+    monkeypatch.setenv("VLLM_KNAPSACK_OSL", "256")
     assert P.kv_spill(cal)[1] == pytest.approx(1 / 256 / (8 * 50e9))
     # Never when the user fixed the KV size, and off by default.
     monkeypatch.setattr(P, "_assumed", {"kv_bytes": 20 * GiB, "kv_fixed": 1})
     assert P.kv_spill(cal) == (0, 0.0)
-    monkeypatch.delenv("VLLM_TP_REPLICATION_KV_OFFLOAD_GIB")
+    monkeypatch.delenv("VLLM_KNAPSACK_KV_OFFLOAD_GIB")
     monkeypatch.setattr(P, "_assumed", {"kv_bytes": 20 * GiB})
     assert P.kv_spill(cal) == (0, 0.0)

@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Online TP-replication planner (VLLM_KNAPSACK_PLAN) for DSA models.
+
+Per-layer plans on top of the DSA pull request: the planner, its probe and the
+replication log are served as vLLM modules, and the DSA model's changed symbols
+(`upstream/dsa_auto/manifest.py`) replace the pull request's ones. Three small
+wrappers connect them to vLLM: the memory profile, the end of weight loading and
+`vllm serve`. With the plan unset, the DSA pull request behaves as without this.
+"""
+
+import os
+from typing import Any
+
+from vllm_knapsack_weight_replication import _patching, _transplant
+from vllm_knapsack_weight_replication.upstream.dsa_auto import manifest
+
+FLAG = "VLLM_KNAPSACK_PLAN"
+_PLANNER = "vllm.model_executor.layers.tp_replication_planner"
+_PROBE = "vllm.model_executor.layers.tp_replication_probe"
+
+
+def _record_profile(original: Any) -> Any:
+    def determine_available_memory(self, *args, **kwargs):
+        out = original(self, *args, **kwargs)
+        if not self.cache_config.kv_cache_memory_bytes:
+            import importlib
+
+            # What the plan must leave besides weights and KV: activations,
+            # CUDA graphs, non-torch memory.
+            reserve = (
+                self.requested_memory
+                - int(self.model_runner.model_memory_usage)
+                - self.available_kv_cache_memory_bytes
+            )
+            importlib.import_module(_PROBE).record_after_profile(self, reserve)
+            importlib.import_module(_PLANNER).check_after_profile(
+                reserve, self.available_kv_cache_memory_bytes
+            )
+        return out
+
+    return determine_available_memory
+
+
+def _log_after_load(original: Any) -> Any:
+    def load_model(self, *args, **kwargs):
+        model = original(self, *args, **kwargs)
+        # After process_weights_after_loading, which can change weight sizes.
+        from vllm.model_executor.layers.tp_replication import (
+            emit_tp_replication_logs,
+        )
+
+        emit_tp_replication_logs()
+        return model
+
+    return load_model
+
+
+def _probe_first(original: Any) -> Any:
+    def cmd(args):
+        import vllm.envs as envs
+
+        if getattr(args, "model_tag", None) is not None:
+            args.model = args.model_tag
+        if (
+            envs.VLLM_KNAPSACK_PROBE
+            and envs.VLLM_KNAPSACK_PLAN.strip() == "auto"
+            and not getattr(args, "headless", False)
+            and getattr(args, "nnodes", 1) == 1
+        ):
+            import importlib
+            import sys
+
+            probe = importlib.import_module(_PROBE)
+            serve_args = sys.argv[2:]
+            path = envs.VLLM_KNAPSACK_PROBE_RESULT or (
+                probe.default_result_path(serve_args)
+            )
+            if not os.path.exists(path):
+                probe.main(["--output", path, "--", *serve_args])
+            os.environ["VLLM_KNAPSACK_PROBE_RESULT"] = path
+        return original(args)
+
+    return cmd
+
+
+def _wrap_worker(mod: Any) -> None:
+    _patching.require(mod.__name__, "Worker.determine_available_memory")
+    _patching.wrap_method(mod.Worker, "determine_available_memory", _record_profile)
+
+
+def _wrap_loader(mod: Any) -> None:
+    _patching.require(mod.__name__, "BaseModelLoader.load_model")
+    _patching.wrap_method(mod.BaseModelLoader, "load_model", _log_after_load)
+
+
+def _wrap_serve(mod: Any) -> None:
+    _patching.require(mod.__name__, "ServeSubcommand.cmd")
+    cls = mod.ServeSubcommand
+    wrapped = _patching._wrap(cls.__dict__["cmd"].__func__, _probe_first)
+    if wrapped is not None:
+        cls.cmd = staticmethod(wrapped)
+
+
+def apply() -> None:
+    _transplant.apply_manifest(manifest, FLAG)
+    # On import, so the API server process does not load the worker for this.
+    _transplant.after_import("vllm.v1.worker.gpu_worker", _wrap_worker)
+    _transplant.after_import(
+        "vllm.model_executor.model_loader.base_loader", _wrap_loader
+    )
+    _transplant.after_import("vllm.entrypoints.cli.serve", _wrap_serve)

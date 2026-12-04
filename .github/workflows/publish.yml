@@ -24,7 +24,7 @@ jobs:
       # The tag must name the version being uploaded (v0.2.0 for 0.2.0).
       - run: |
           tag="${{ github.event.inputs.ref || github.ref_name }}"
-          version=$(python -c "import sys; sys.path.insert(0, 'src'); import vllm_tp_replication as m; print(m.__version__)")
+          version=$(python -c "import sys; sys.path.insert(0, 'src'); import vllm_knapsack_weight_replication as m; print(m.__version__)")
           test "$tag" = "v$version" || { echo "tag $tag != v$version"; exit 1; }
       - uses: actions/upload-artifact@v7
         with:

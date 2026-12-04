@@ -3,10 +3,11 @@
 """Copy a vLLM pull request's edited files into the package and write its manifest.
 
 For every edited file the PR's version is copied unchanged under
-src/vllm_tp_replication/upstream/<feature>/, and the manifest lists the symbols the
-PR changes (top-level functions/assignments, class methods and class attributes)
-with the hash of their source at the PR base. At run time `_transplant` checks the
-installed vLLM against those hashes and installs the PR's version of each symbol.
+src/vllm_knapsack_weight_replication/upstream/<feature>/, and the manifest lists
+the symbols the PR changes (top-level functions/assignments, class methods and
+class attributes) with the hash of their source at the PR base. At run time
+`_transplant` checks the installed vLLM against those hashes and installs the PR's
+version of each symbol.
 
     python tools/sync_pr.py --repo ~/workspace/vllm-knapsack --base 85a084c38c \
         --head 549997ee --feature dsa vllm/models/deepseek_v32/attention.py ...
@@ -19,9 +20,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vllm_tp_replication._transplant import symbol_sources  # noqa: E402
+from vllm_knapsack_weight_replication._transplant import symbol_sources  # noqa: E402
 
-PKG = Path(__file__).resolve().parents[1] / "src" / "vllm_tp_replication"
+PKG = Path(__file__).resolve().parents[1] / "src" / "vllm_knapsack_weight_replication"
 
 
 def _show(repo: str, rev: str, path: str) -> str | None:

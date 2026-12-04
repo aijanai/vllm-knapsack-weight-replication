@@ -41,12 +41,12 @@ def test_mega_attention_is_chosen_for_tp_under_a_plan(monkeypatch):
         flash_mla_mega_attn, "is_flashmla_mega_attn_supported", lambda: (True, "")
     )
     monkeypatch.setattr(flash_mla_mega_attn, "WV_GROUP_SIZE", 8)
-    monkeypatch.setattr(envs, "VLLM_DSV41_REPLICATE_MIXER", True, raising=False)
+    monkeypatch.setattr(envs, "VLLM_KNAPSACK_DSV41_MIXER", True, raising=False)
     cfg = _config(num_attention_heads=64, o_groups=8)
     # TP16 leaves 4 heads per rank: unservable sharded, servable whole.
     cfg.parallel_config = SimpleNamespace(tensor_parallel_size=16)
     is_available = flash_mla_mega_attn.DeepseekV4MegaAttnAttention.is_available_for
-    monkeypatch.setattr(envs, "VLLM_TP_REPLICATION_PLAN", "", raising=False)
+    monkeypatch.setattr(envs, "VLLM_KNAPSACK_PLAN", "", raising=False)
     assert is_available(cfg)
-    monkeypatch.setattr(envs, "VLLM_TP_REPLICATION_PLAN", "auto", raising=False)
+    monkeypatch.setattr(envs, "VLLM_KNAPSACK_PLAN", "auto", raising=False)
     assert not is_available(cfg)

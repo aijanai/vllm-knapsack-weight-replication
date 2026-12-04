@@ -1,6 +1,6 @@
 # Knapsack planner
 
-Offline tool that tells which replication switch to set before launching vLLM, for a model, a platform, a TP degree and an expected mix of batch sizes. It does not change vLLM: it prints the `export VLLM_..._REPLICATE_...=...` line of the best plan that fits in memory.
+Offline tool that tells which replication switch to set before launching vLLM, for a model, a platform, a TP degree and an expected mix of batch sizes. It does not change vLLM: it prints the `export VLLM_KNAPSACK_...=...` line of the best plan that fits in memory.
 
 The switches replicate one kind of block in every layer; the planner compares the plans each switch offers, e.g. `none` / `attn` for MiniMax, `none` / `mla` / `kda` / `all` for GLM-5.3-Flash.
 
@@ -33,7 +33,7 @@ Output:
   none       0.0   12.2ms   31.2ms   65.7ms     33.94ms    81.9  32.1  15.2
   attn       4.8   11.2ms   24.9ms   52.0ms     27.56ms    89.6  40.1  19.2
 
-plan: attn  ->  export VLLM_MINIMAX_M3_REPLICATE_ATTN=1
+plan: attn  ->  export VLLM_KNAPSACK_MINIMAX_M3_ATTN=1
 ```
 
 Options: `--sku` (`rtx` = RTX PRO 6000, `rtx5090`, `spark`), `--spare-gb` (memory per rank available for replicated weights; plans above it are marked "does not fit"), `--spec K` (draft tokens verified per step), `--isl/--osl` (adds the other requests' prefill steps), `--ctx` (context length per request).

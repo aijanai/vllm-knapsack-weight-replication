@@ -6,8 +6,8 @@ so `vllm.triton_utils.tp_synced_autotune` and friends resolve to this package.""
 import pytest
 import torch
 
-from vllm_tp_replication import _envs, autotune_patch, topk_patch
-from vllm_tp_replication.models import (
+from vllm_knapsack_weight_replication import _envs, autotune_patch, topk_patch
+from vllm_knapsack_weight_replication.models import (
     deepseek_v41,
     dsa,
     dsa_auto,
