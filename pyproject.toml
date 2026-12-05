@@ -50,6 +50,9 @@ extend-exclude = [
     "tests/test_qwen3_5_replicate_ffn.py",
     "tests/test_dsa_replicate_routing.py",
     "tests/test_minimax_m3_replicate_attn.py",
+    "tests/test_glm5next_replicate_mixer.py",
+    "tests/test_muse_spark_replicate_attn.py",
+    "tests/test_nemotron_h_replicate_mixer.py",
     "src/vllm_knapsack_weight_replication/upstream",
     # Research scripts copied from the benchmark kit (not shipped in the wheel).
     "tools/offline_planner",

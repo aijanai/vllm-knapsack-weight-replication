@@ -46,6 +46,26 @@ _FEATURES = (
         "vllm.models.minimax_m3.common.replicate",
         "models.minimax_m3",
     ),
+    (
+        "VLLM_KNAPSACK_GLM5NEXT_MIXER",
+        "envs:VLLM_KNAPSACK_GLM5NEXT_MIXER",
+        "models.glm5next",
+    ),
+    (
+        "VLLM_KNAPSACK_QWEN4EXP_MIXER",
+        "envs:VLLM_KNAPSACK_QWEN4EXP_MIXER",
+        "models.qwen4exp",
+    ),
+    (
+        "VLLM_KNAPSACK_MUSE_SPARK_ATTN",
+        "envs:VLLM_KNAPSACK_MUSE_SPARK_ATTN",
+        "models.muse_spark",
+    ),
+    (
+        "VLLM_KNAPSACK_NEMOTRON_H_MIXER",
+        "envs:VLLM_KNAPSACK_NEMOTRON_H_MIXER",
+        "models.nemotron_h",
+    ),
     # The online planner (per-layer plans); not an upstream pull request.
     # dsa_auto serves the planner modules, so it goes first.
     (
@@ -66,6 +86,10 @@ _NEEDS = {
     "VLLM_KNAPSACK_DSA_ATTN": ("autotune_patch", "topk_patch"),
     "VLLM_KNAPSACK_DSV41_MIXER": ("autotune_patch", "topk_patch"),
     "VLLM_KNAPSACK_MINIMAX_M3_ATTN": ("autotune_patch",),
+    "VLLM_KNAPSACK_GLM5NEXT_MIXER": ("autotune_patch", "topk_patch"),
+    "VLLM_KNAPSACK_QWEN4EXP_MIXER": ("autotune_patch", "topk_patch"),
+    "VLLM_KNAPSACK_MUSE_SPARK_ATTN": ("autotune_patch",),
+    "VLLM_KNAPSACK_NEMOTRON_H_MIXER": ("autotune_patch",),
     # Its model code extends the DSA and DeepSeek-V4.1 pull requests'.
     "VLLM_KNAPSACK_PLAN": (
         "autotune_patch",
@@ -91,6 +115,11 @@ def _ships(module: str) -> bool:
         return False
 
 
+def _on(value: object) -> bool:
+    # String switches (GLM5NEXT_MIXER) are off at "0", like the PR reads them.
+    return bool(value) and value != "0"
+
+
 _import = importlib.import_module
 
 
@@ -98,7 +127,7 @@ def register() -> None:
     global _applied
     if _applied:
         return
-    wanted = [f for f in _FEATURES if _envs.FLAGS[f[0]]()]
+    wanted = [f for f in _FEATURES if _on(_envs.FLAGS[f[0]]())]
     if not wanted:
         return
     _applied = True

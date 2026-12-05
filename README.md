@@ -35,14 +35,16 @@ On NVLink-connected GPUs inside one node the all-reduce is cheap and replication
 | `VLLM_KNAPSACK_QWEN3_5_FFN` | vllm-project/vllm#67285: dense Qwen3.5 keeps every MLP whole | ported |
 | `VLLM_KNAPSACK_MINIMAX_M3_ATTN` | vllm-project/vllm#66378: MiniMax-M3 keeps every attention layer whole | ported |
 | `VLLM_KNAPSACK_DSA_ATTN` (+ `VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS`) | vllm-project/vllm#66867: DSA (DeepSeek-V3.2, GLM-5.x) keeps every sparse-MLA layer whole; small steps can run head-sharded | ported |
-| GLM-5.x-Next KDA and MLA mixers | vllm-project/vllm#66868 | to do |
+| `VLLM_KNAPSACK_GLM5NEXT_MIXER` (+ `VLLM_KNAPSACK_MIN_KV_TOKENS`) | vllm-project/vllm#66868: GLM-5.x-Next keeps its KDA and/or MLA mixers whole | ported |
 | `VLLM_KNAPSACK_DSV41_MIXER` | vllm-project/vllm#66869: DeepSeek-V4.1 keeps every attention layer whole | ported |
-| Qwen4Exp GDN and QSA mixers | vllm-project/vllm#66870 | to do |
-| Muse Spark attention | vllm-project/vllm#66871 | to do |
-| NemotronH Mamba2 and attention mixers | vllm-project/vllm#66872 | to do |
+| `VLLM_KNAPSACK_QWEN4EXP_MIXER` | vllm-project/vllm#66870: Qwen4Exp keeps every GDN and QSA mixer whole | ported |
+| `VLLM_KNAPSACK_MUSE_SPARK_ATTN` | vllm-project/vllm#66871: Muse Spark keeps every attention layer whole | ported |
+| `VLLM_KNAPSACK_NEMOTRON_H_MIXER` | vllm-project/vllm#66872: Nemotron-H keeps every Mamba2 and attention mixer whole | ported |
 | `VLLM_KNAPSACK_PLAN` | Online planner (this package, not a pull request): per-layer plans, picked at startup from a probe and a memory budget | DSA models, DeepSeek-V4.1 |
 
 A replication switch installs what it needs underneath: the synced autotune for every model, and the canonical top-k for the sparse-attention models. Without them the ranks of a replicated block drift apart in the last bits, and nothing re-syncs them.
+
+`VLLM_KNAPSACK_QWEN4EXP_MIXER` and `VLLM_KNAPSACK_NEMOTRON_H_MIXER` each install their own version of the same KV block-size helpers in `vllm.platforms.interface`, so set at most one of them per server (one model per server anyway).
 
 ## Switch reference
 
@@ -57,6 +59,11 @@ All switches are environment variables read when vLLM starts. Write booleans as 
 | `VLLM_KNAPSACK_DSA_ATTN` | `0`/`1` (`0`) | DSA models (DeepSeek-V3.2, GLM-5.x): every sparse-MLA layer whole on each rank. |
 | `VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS` | integer (`0`) | With `VLLM_KNAPSACK_DSA_ATTN`: steps with fewer tokens than this run head-sharded on slices of the replicated weights, then all-reduce. `0`: never. |
 | `VLLM_KNAPSACK_DSV41_MIXER` | `0`/`1` (`0`) | DeepSeek-V4.1: every attention layer whole on each rank. |
+| `VLLM_KNAPSACK_GLM5NEXT_MIXER` | `0`, `1`/`all`, `mla`, `kda` or a comma list (`0`) | GLM-5.x-Next: the named mixers whole on each rank. |
+| `VLLM_KNAPSACK_MIN_KV_TOKENS` | integer (`0`) | Startup fails if replication leaves fewer KV cache tokens than this. `0`: no minimum. Read by the GLM-5.x-Next port so far. |
+| `VLLM_KNAPSACK_QWEN4EXP_MIXER` | `0`/`1` (`0`) | Qwen4Exp: every GDN and QSA mixer whole on each rank. |
+| `VLLM_KNAPSACK_MUSE_SPARK_ATTN` | `0`/`1` (`0`) | Muse Spark: every attention layer whole on each rank. |
+| `VLLM_KNAPSACK_NEMOTRON_H_MIXER` | `0`/`1` (`0`) | Nemotron-H: every Mamba2 and attention mixer whole on each rank. |
 | `VLLM_KNAPSACK_PLAN` | unset, `auto`, `none` or a layer list (unset) | Online planner. Unset: the per-model switches above apply. `auto`: the planner picks the layers. `none`: replicate nothing. A list is `kind:ranges` parts joined by `;`, ranges like `0-3,7`, kinds `dsa_attn`, `dsv41_mixer` or `*` (any), e.g. `dsa_attn:0-77`. |
 | `VLLM_KNAPSACK_PROBE` | `0`/`1` (`0`) | `vllm serve` runs the probe first (single node) unless a result for the same arguments exists. |
 | `VLLM_KNAPSACK_PROBE_RESULT` | path (empty) | Probe result JSON that `auto` reads. Empty with the probe on: `$VLLM_CACHE_ROOT/tp_replication/<hash of the serve arguments>.json`. Without a matching result `auto` estimates activations and models the gains instead of measuring them. |
@@ -91,7 +98,7 @@ vllm serve <model> --tensor-parallel-size 2   # unchanged command
 
 ## Offline planner
 
-`tools/offline_planner/` holds the roofline planner used to choose the per-model switches before the online planner existed: safetensors headers plus measured all-reduce tables (`tar/`) give the expected step time of each plan. It is a research tool, kept in the repository but not shipped in the package; see its README. Besides the switches above it prints `VLLM_KNAPSACK_GLM5NEXT_MIXER`, `VLLM_KNAPSACK_QWEN4EXP_MIXER`, `VLLM_KNAPSACK_MUSE_SPARK_ATTN` and `VLLM_KNAPSACK_NEMOTRON_H_MIXER`: those live only in their pull requests (the "to do" rows) and do nothing with this package yet.
+`tools/offline_planner/` holds the roofline planner used to choose the per-model switches before the online planner existed: safetensors headers plus measured all-reduce tables (`tar/`) give the expected step time of each plan. It is a research tool, kept in the repository but not shipped in the package; see its README.
 
 ## How it works
 

@@ -36,6 +36,22 @@ FLAGS: dict[str, Callable[[], Any]] = {
     # vllm-project/vllm#66378: MiniMax-M3 keeps every attention layer whole on each
     # TP rank; MoE stays tensor-parallel.
     "VLLM_KNAPSACK_MINIMAX_M3_ATTN": _flag("VLLM_KNAPSACK_MINIMAX_M3_ATTN"),
+    # vllm-project/vllm#66868: GLM-5.x-Next keeps its mixers whole on each TP rank;
+    # "1"/"all", "mla" or "kda". MoE/MLP stay tensor-parallel.
+    "VLLM_KNAPSACK_GLM5NEXT_MIXER": lambda: os.getenv(
+        "VLLM_KNAPSACK_GLM5NEXT_MIXER", "0"
+    ).lower(),
+    # Startup fails if the replication plan leaves fewer KV tokens than this (0: no
+    # minimum). Read by the GLM-5.x-Next port so far.
+    "VLLM_KNAPSACK_MIN_KV_TOKENS": lambda: int(
+        os.getenv("VLLM_KNAPSACK_MIN_KV_TOKENS", "0")
+    ),
+    # vllm-project/vllm#66870: Qwen4Exp keeps every mixer (GDN and QSA) whole.
+    "VLLM_KNAPSACK_QWEN4EXP_MIXER": _flag("VLLM_KNAPSACK_QWEN4EXP_MIXER"),
+    # vllm-project/vllm#66871: Muse Spark keeps every attention layer whole.
+    "VLLM_KNAPSACK_MUSE_SPARK_ATTN": _flag("VLLM_KNAPSACK_MUSE_SPARK_ATTN"),
+    # vllm-project/vllm#66872: Nemotron-H keeps every mixer (Mamba2, attention) whole.
+    "VLLM_KNAPSACK_NEMOTRON_H_MIXER": _flag("VLLM_KNAPSACK_NEMOTRON_H_MIXER"),
     # Per-layer replication (online planner, DSA models so far): "auto" picks the
     # layers from the probe and the memory budget; "kind:0-3,7;..." names them.
     # Unset: the per-model switches above apply.

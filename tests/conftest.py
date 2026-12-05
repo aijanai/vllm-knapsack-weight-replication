@@ -12,8 +12,12 @@ from vllm_knapsack_weight_replication.models import (
     dsa,
     dsa_auto,
     dsv41_auto,
+    glm5next,
     minimax_m3,
+    muse_spark,
+    nemotron_h,
     qwen3_5,
+    qwen4exp,
 )
 
 _envs.register()
@@ -25,6 +29,12 @@ dsa_auto.apply()
 deepseek_v41.apply()
 dsv41_auto.apply()
 minimax_m3.apply()
+glm5next.apply()
+muse_spark.apply()
+# Qwen4Exp and Nemotron-H patch the same Platform helpers; Nemotron-H's tests
+# check them, so its version goes last.
+qwen4exp.apply()
+nemotron_h.apply()
 
 
 @pytest.fixture
@@ -82,3 +92,13 @@ def dist_init():
     finally:
         with contextlib.suppress(OSError):
             os.unlink(temp_file)
+
+
+@pytest.fixture
+def default_vllm_config():
+    """vLLM's tests/conftest.py fixture: a default VllmConfig as the current one."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    config = VllmConfig()
+    with set_current_vllm_config(config):
+        yield config
