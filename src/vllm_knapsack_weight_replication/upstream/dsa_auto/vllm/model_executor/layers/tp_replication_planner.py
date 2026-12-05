@@ -252,10 +252,7 @@ def memory_budget(
         else checkpoint_bytes(vllm_config)
         / (pc.tensor_parallel_size * pc.pipeline_parallel_size)
     )
-    tokens = (
-        envs.VLLM_KNAPSACK_SESSION_TOKENS
-        or vllm_config.model_config.max_model_len
-    )
+    tokens = envs.VLLM_KNAPSACK_SESSION_TOKENS or vllm_config.model_config.max_model_len
     draft_w, draft_kv = draft_memory(
         vllm_config, layer_kv_bytes_per_token, with_mtp_weights=weight_bytes is not None
     )
@@ -369,9 +366,7 @@ def kv_spill(cal: Calibration) -> tuple[int, float]:
         # Per decode step: a request spans OSL / (1 + accepted) steps.
         requests_per_unit = (1 + max(envs.VLLM_KNAPSACK_SPEC_ACCEPT, 0)) / osl
     else:
-        logger.info(
-            "TP replication: KV offload not modeled without VLLM_KNAPSACK_OSL."
-        )
+        logger.info("TP replication: KV offload not modeled without VLLM_KNAPSACK_OSL.")
         return 0, 0.0
     idle = (_assumed["kv_bytes"] + _spilled()) * (sessions - running) // sessions
     spill = min(int(gib * 2**30), idle)

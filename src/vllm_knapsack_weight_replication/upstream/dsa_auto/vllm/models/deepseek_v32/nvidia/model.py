@@ -124,9 +124,7 @@ def _plan_dsa_attn_replication(
     itemsize = torch.get_default_dtype().itemsize
     sc = vllm_config.speculative_config
     verify = 1 + (sc.num_speculative_tokens if sc is not None else 0)
-    ar_bytes = (
-        envs.VLLM_KNAPSACK_DECODE_BS * verify * first.hidden_size * itemsize
-    )
+    ar_bytes = envs.VLLM_KNAPSACK_DECODE_BS * verify * first.hidden_size * itemsize
     tp_replication_planner.plan_blocks(
         [
             tp_replication_planner.Block("dsa_attn", i, shard * (tp - 1), ar_bytes)
