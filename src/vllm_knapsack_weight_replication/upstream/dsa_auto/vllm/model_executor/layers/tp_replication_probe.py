@@ -149,6 +149,12 @@ def _arg(serve_args: list[str], name: str, default: str | None = None) -> str | 
     return default
 
 
+# The head keeps a healthy probe server up this long; the other nodes poll it
+# every _FOLLOW_POLL_S, so they see it up before it goes.
+_HEAD_LINGER_S = 30
+_FOLLOW_POLL_S = 2
+
+
 def _follow_head(proc: subprocess.Popen, head_url: str, timeout_s: float) -> None:
     """Headless node: stop the local server once the head's server has gone.
 
@@ -167,7 +173,7 @@ def _follow_head(proc: subprocess.Popen, head_url: str, timeout_s: float) -> Non
         misses = 0 if up else misses + 1
         if (seen_up and misses >= 3) or (not seen_up and time.monotonic() > deadline):
             return
-        time.sleep(5)
+        time.sleep(_FOLLOW_POLL_S)
 
 
 def _without(serve_args: list[str], name: str) -> list[str]:
@@ -260,6 +266,10 @@ def run_variant(
             _follow_head(proc, f"http://{head}:{port}", a.timeout)
         else:
             _wait_healthy(proc, f"http://127.0.0.1:{port}", a.timeout)
+            if multi_node:
+                # Stay up until the other nodes have seen the head healthy: they
+                # stop their own server only after that (_follow_head).
+                time.sleep(_HEAD_LINGER_S)
     finally:
         if proc.poll() is None:
             proc.terminate()
