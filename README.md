@@ -44,6 +44,33 @@ On NVLink-connected GPUs inside one node the all-reduce is cheap and replication
 
 A replication switch installs what it needs underneath: the synced autotune for every model, and the canonical top-k for the sparse-attention models. Without them the ranks of a replicated block drift apart in the last bits, and nothing re-syncs them.
 
+## Switch reference
+
+All switches are environment variables read when vLLM starts. Write booleans as `0`/`1`: the package also takes `true`, but the pull requests (except #66526) parse an integer, so `true` would fail on a vLLM that ships them.
+
+| Variable | Values (default) | Effect |
+| --- | --- | --- |
+| `VLLM_TRITON_SYNC_AUTOTUNE_TP` | `0`/`1` (`0`) | Every TP rank uses rank 0's Triton autotune choice. Turned on by any replication switch. |
+| `VLLM_DETERMINISTIC_SPARSE_TOPK` | `0`/`1` (`0`) | Canonical sparse-indexer top-k: same set and order on every rank. Turned on by replication on sparse-attention models. |
+| `VLLM_KNAPSACK_QWEN3_5_FFN` | `0`/`1` (`0`) | Dense Qwen3.5: every MLP whole on each rank. |
+| `VLLM_KNAPSACK_MINIMAX_M3_ATTN` | `0`/`1` (`0`) | MiniMax-M3: every attention layer whole on each rank. |
+| `VLLM_KNAPSACK_DSA_ATTN` | `0`/`1` (`0`) | DSA models (DeepSeek-V3.2, GLM-5.x): every sparse-MLA layer whole on each rank. |
+| `VLLM_KNAPSACK_DSA_ATTN_MIN_TOKENS` | integer (`0`) | With `VLLM_KNAPSACK_DSA_ATTN`: steps with fewer tokens than this run head-sharded on slices of the replicated weights, then all-reduce. `0`: never. |
+| `VLLM_KNAPSACK_DSV41_MIXER` | `0`/`1` (`0`) | DeepSeek-V4.1: every attention layer whole on each rank. |
+| `VLLM_KNAPSACK_PLAN` | unset, `auto`, `none` or a layer list (unset) | Online planner. Unset: the per-model switches above apply. `auto`: the planner picks the layers. `none`: replicate nothing. A list is `kind:ranges` parts joined by `;`, ranges like `0-3,7`, kinds `dsa_attn`, `dsv41_mixer` or `*` (any), e.g. `dsa_attn:0-77`. |
+| `VLLM_KNAPSACK_PROBE` | `0`/`1` (`0`) | `vllm serve` runs the probe first (single node) unless a result for the same arguments exists. |
+| `VLLM_KNAPSACK_PROBE_RESULT` | path (empty) | Probe result JSON that `auto` reads. Empty with the probe on: `$VLLM_CACHE_ROOT/tp_replication/<hash of the serve arguments>.json`. Without a matching result `auto` estimates activations and models the gains instead of measuring them. |
+| `VLLM_KNAPSACK_SESSIONS` | integer (`0`) | Sessions whose KV stays resident; sizes the memory budget. `0`: use `VLLM_KNAPSACK_BUDGET_GIB`. |
+| `VLLM_KNAPSACK_SESSION_TOKENS` | integer (`0`) | Tokens per session for that KV. `0`: `max_model_len` (a plan that holds for any load). |
+| `VLLM_KNAPSACK_BUDGET_GIB` | float (`0`) | Fixed GiB per rank for replicated weights, used when `VLLM_KNAPSACK_SESSIONS` is `0`. |
+| `VLLM_KNAPSACK_DECODE_BS` | integer (`1`) | Decode batch the gain is weighed at. |
+| `VLLM_KNAPSACK_ISL` | integer (`0`) | New prompt tokens of a typical request (prefill gain). |
+| `VLLM_KNAPSACK_OSL` | integer (`0`) | Output tokens of a typical request (decode gain). |
+| `VLLM_KNAPSACK_SPEC_ACCEPT` | float (`0`) | Mean accepted draft tokens per verify step: decode steps are `OSL / (1 + SPEC_ACCEPT)`. |
+| `VLLM_KNAPSACK_KV_OFFLOAD_GIB` | float (`0`) | Host RAM per rank for KV (as given to the server's KV offloading); lets the plan move idle sessions' KV there to replicate more. |
+
+`VLLM_KNAPSACK_PROBE_OUT` is set by the probe for the servers it starts; do not set it yourself.
+
 ## Online planner
 
 Instead of replicating every layer, `VLLM_KNAPSACK_PLAN` picks which ones:
@@ -64,7 +91,7 @@ vllm serve <model> --tensor-parallel-size 2   # unchanged command
 
 ## Offline planner
 
-`tools/offline_planner/` holds the roofline planner used to choose the per-model switches before the online planner existed: safetensors headers plus measured all-reduce tables (`tar/`) give the expected step time of each plan. It is a research tool, kept in the repository but not shipped in the package; see its README.
+`tools/offline_planner/` holds the roofline planner used to choose the per-model switches before the online planner existed: safetensors headers plus measured all-reduce tables (`tar/`) give the expected step time of each plan. It is a research tool, kept in the repository but not shipped in the package; see its README. Besides the switches above it prints `VLLM_KNAPSACK_GLM5NEXT_MIXER`, `VLLM_KNAPSACK_QWEN4EXP_MIXER`, `VLLM_KNAPSACK_MUSE_SPARK_ATTN` and `VLLM_KNAPSACK_NEMOTRON_H_MIXER`: those live only in their pull requests (the "to do" rows) and do nothing with this package yet.
 
 ## How it works
 
