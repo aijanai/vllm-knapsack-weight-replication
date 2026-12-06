@@ -17,28 +17,43 @@ from vllm_knapsack_weight_replication.upstream.dsa_auto import manifest as dsa_a
 from vllm_knapsack_weight_replication.upstream.dsv41 import manifest as dsv41
 from vllm_knapsack_weight_replication.upstream.dsv41_auto import manifest as dsv41_auto
 from vllm_knapsack_weight_replication.upstream.minimax_m3 import manifest as minimax_m3
+from vllm_knapsack_weight_replication.upstream.minimax_m3_auto import (
+    manifest as minimax_m3_auto,
+)
 
-MANIFESTS = {"dsa": dsa, "dsv41": dsv41, "minimax_m3": minimax_m3}
-# Applied after their PRs (conftest): their symbols win where both list one.
-LAYERED = {"dsa_auto": dsa_auto, "dsv41_auto": dsv41_auto}
+# minimax_m3 is replaced by minimax_m3_auto in the test process (see conftest).
+MANIFESTS = {"dsa": dsa, "dsv41": dsv41}
+# Applied after their PRs, in this order (conftest): a later feature's symbols
+# and served modules win where two list the same.
+LAYERED = {
+    "dsa_auto": dsa_auto,
+    "dsv41_auto": dsv41_auto,
+    "minimax_m3_auto": minimax_m3_auto,
+}
+ORDER = [*MANIFESTS, *LAYERED]
 
 
-def _overridden(feature: str, entry: dict) -> set[str]:
-    if feature in LAYERED:
-        return set()
-    return {
-        name
-        for layer in LAYERED.values()
-        for e in layer.ENTRIES
-        if e["module"] == entry["module"]
-        for name in e.get("symbols", {})
-    }
+def _overridden(feature: str, entry: dict) -> set[str] | None:
+    """Names a later feature replaces in `entry`'s module; None: all of it."""
+    manifests = {**MANIFESTS, **LAYERED}
+    names: set[str] = set()
+    for later in ORDER[ORDER.index(feature) + 1 :]:
+        for e in manifests[later].ENTRIES:
+            if e["module"] != entry["module"]:
+                continue
+            if e.get("new_module"):
+                return None
+            names |= set(e.get("symbols", {}))
+    return names
 
 
 def _entries():
     for feature, manifest in {**MANIFESTS, **LAYERED}.items():
         for entry in manifest.ENTRIES:
-            entry = {**entry, "skip": _overridden(feature, entry)}
+            skip = _overridden(feature, entry)
+            if skip is None:
+                continue
+            entry = {**entry, "skip": skip}
             yield pytest.param(entry, id=f"{feature}:{entry['module']}")
 
 
@@ -128,3 +143,27 @@ def test_after_import_hook(tmp_path, monkeypatch):
     sys.modules.pop("late_mod", None)
     _transplant._finder.after.pop("late_mod")
     assert isinstance(sys.modules.get("vllm"), types.ModuleType)
+
+
+def test_minimax_m3_auto_carries_the_pull_request():
+    """minimax_m3_auto replaces minimax_m3: it changes every model and linear symbol
+    the pull request changes, and serves its new module. The metadata builders
+    the pull request widens for replicated layers stay at the vLLM base."""
+    from vllm_knapsack_weight_replication.plugin import _SUPERSEDES
+
+    assert _SUPERSEDES["models.minimax_m3_auto"] == ("models.minimax_m3",)
+    auto = {e["module"]: e for e in minimax_m3_auto.ENTRIES}
+    left_at_base = {
+        "vllm.models.minimax_m3.common.indexer",
+        "vllm.models.minimax_m3.nvidia.sparse_attention_msa",
+    }
+    for entry in minimax_m3.ENTRIES:
+        if entry["module"] in left_at_base:
+            assert entry["module"] not in auto
+            continue
+        mine = auto[entry["module"]]
+        if entry.get("new_module"):
+            assert mine.get("new_module")
+            continue
+        for name, base_hash in entry["symbols"].items():
+            assert mine["symbols"][name] == base_hash, name

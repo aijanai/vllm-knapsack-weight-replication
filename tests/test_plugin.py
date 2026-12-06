@@ -116,11 +116,26 @@ def test_plan_layers_the_planner_on_the_dsa_pull_request(fresh, monkeypatch):
         "vllm_knapsack_weight_replication.topk_patch",
         "vllm_knapsack_weight_replication.models.dsa",
         "vllm_knapsack_weight_replication.models.deepseek_v41",
-        "vllm_knapsack_weight_replication.models.minimax_m3",
         "vllm_knapsack_weight_replication.models.dsa_auto",
         "vllm_knapsack_weight_replication.models.dsv41_auto",
         "vllm_knapsack_weight_replication.models.minimax_m3_auto",
     ]
+
+
+@pytest.mark.parametrize("plan", [None, "auto"])
+def test_minimax_switch_under_a_plan_takes_the_split(fresh, monkeypatch, plan):
+    """The switch alone keeps the pull request; with a plan, minimax_m3_auto (which
+    carries the pull request too) replaces it."""
+    if plan is None:
+        monkeypatch.delenv("VLLM_KNAPSACK_PLAN", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_KNAPSACK_PLAN", plan)
+    monkeypatch.setenv("VLLM_KNAPSACK_MINIMAX_M3_ATTN", "1")
+    monkeypatch.setattr(plugin, "_ships", lambda module: False)
+    plugin.register()
+    pr = "vllm_knapsack_weight_replication.models.minimax_m3"
+    auto = "vllm_knapsack_weight_replication.models.minimax_m3_auto"
+    assert (pr in fresh, auto in fresh) == (plan is None, plan is not None)
 
 
 def test_dsa_switch_alone_keeps_the_pull_request_version(fresh, monkeypatch):

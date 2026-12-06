@@ -443,7 +443,11 @@ def test_cut_model_skips_layers_it_does_not_build(tmp_path):
     from vllm.model_executor.model_loader.weight_utils import (
         filter_safetensors_files_by_weight_name,
     )
-    from vllm.models.deepseek_v32.nvidia.model import _beyond_built_layers
+
+    dsa = pytest.importorskip("vllm.models.deepseek_v32.nvidia.model")
+    if not hasattr(dsa, "_beyond_built_layers"):
+        pytest.skip("the DSA replication PR is not on this branch")
+    _beyond_built_layers = dsa._beyond_built_layers
 
     config = SimpleNamespace(num_hidden_layers=2)
     unused = lambda name: _beyond_built_layers(config, name)  # noqa: E731
@@ -458,7 +462,7 @@ def test_cut_model_skips_layers_it_does_not_build(tmp_path):
     save_file(
         {"model.layers.3.w": torch.zeros(1), "model.layers.4.w": torch.ones(1)}, b
     )
-    # vLLM drops whole shards only; load_weights skips the rest by name.
+    # Whole shards only: load_weights drops the rest (layer 5 in shard a).
     assert filter_safetensors_files_by_weight_name([a, b], unused) == [a]
 
 
@@ -498,41 +502,253 @@ def test_probe_compares_with_plain_tp_without_shardq_when_it_loses(monkeypatch):
     assert cal.fixed_cost_s == pytest.approx(2 * 0.001)
 
 
-def test_spill_buys_layers_only_when_reloads_cost_less():
-    cal = _cal()
-    cal.layer_gain_s = 10e-6
-    blocks = _blocks(6, extra=1 * GiB)
-    # 2 GiB of budget plus up to 5 GiB of spill (headroom for the rounding).
-    cheap = P.solve(blocks, cal, 2 * GiB, 5 * GiB, 1e-6 / GiB)
-    assert len(cheap[0]) == 6 and cheap[2] == 6 * GiB
-    assert cheap[1] == pytest.approx(60e-6 - 4e-6)
-    dear = P.solve(blocks, cal, 2 * GiB + 8 * MiB, 5 * GiB, 20e-6 / GiB)
-    assert len(dear[0]) == 2 and dear[1] == pytest.approx(20e-6)
-    # No budget left at all: spill alone.
-    assert len(P.solve(blocks, cal, -GiB, 3 * GiB + 8 * MiB, 1e-6 / GiB)[0]) == 3
+# Per-layer KV and state blocks (head-group split): MiniMax-like GQA layer at
+# TP=4, 8 kv heads x 128 x bf16 x (k, v) = 1 KiB/token per rank, x4 replicated.
+KV_EXTRA = 3 * 1024
 
 
-def test_kv_spill_prices_reloads_of_idle_sessions(monkeypatch):
-    monkeypatch.setenv("VLLM_KNAPSACK_KV_OFFLOAD_GIB", "8")
-    monkeypatch.setenv("VLLM_KNAPSACK_SESSIONS", "10")
-    monkeypatch.setenv("VLLM_KNAPSACK_DECODE_BS", "2")
-    monkeypatch.delenv("VLLM_KNAPSACK_OSL", raising=False)
-    monkeypatch.setattr(P, "_assumed", {"kv_bytes": 20 * GiB, "tokens": 1})
-    monkeypatch.setattr(P, "_objective", "request (1 prefill chunks + 256 steps)")
+def _kv_blocks(n: int, kind: str = "attn") -> list[P.Block]:
+    return [
+        P.Block(kind, i, 10 * MiB, 14336, kv_bytes_per_token=KV_EXTRA) for i in range(n)
+    ]
+
+
+def _load(monkeypatch, isl: int, osl: int, bs: int = 1):
+    monkeypatch.setenv("VLLM_KNAPSACK_ISL", str(isl))
+    monkeypatch.setenv("VLLM_KNAPSACK_OSL", str(osl))
+    monkeypatch.setenv("VLLM_KNAPSACK_DECODE_BS", str(bs))
+    cal = _cal(ar_us=50.0, gbps=1800.0)
+    cal.kv_hold_tokens = 2 * (isl + osl)  # 2 sessions
+    cal.state_seqs = 64
+    return cal
+
+
+def test_kv_blocks_fill_at_short_context(monkeypatch):
+    cal = _load(monkeypatch, 2048, 256)
+    chosen, saved, used = P.solve(_kv_blocks(8), cal, 10 * GiB)
+    assert len(chosen) == 8
+    # Memory: weights + 2 sessions x 2304 tokens of replicated KV.
+    assert used == 8 * (10 * MiB + 2 * 2304 * KV_EXTRA)
+    # Gain: 50 us AR - weight read - (2048 + 128) tokens x 3 KiB of KV read.
+    read = (10 * MiB + 2176 * KV_EXTRA) / 1.8e12
+    assert saved == pytest.approx(8 * (50e-6 - read))
+
+
+def test_kv_blocks_empty_at_long_context(monkeypatch):
+    cal = _load(monkeypatch, 200_000, 256)
+    # ~615 MB more KV read per step (~340 us) beats a 50 us all-reduce.
+    assert P.solve(_kv_blocks(8), cal, 100 * GiB)[0] == frozenset()
+    # Measured gains pay the KV read beyond the probe's context.
+    cal.layer_gain_s, cal.probe_kv_tokens, cal.probe_seqs = 20e-6, 2048, 1
+    assert P.solve(_kv_blocks(8), cal, 100 * GiB)[0] == frozenset()
+    cal = _load(monkeypatch, 2048, 0)
+    cal.layer_gain_s, cal.probe_kv_tokens, cal.probe_seqs = 20e-6, 2048, 1
+    chosen, saved, _ = P.solve(_kv_blocks(8), cal, 100 * GiB)
+    assert len(chosen) == 8 and saved == pytest.approx(8 * 20e-6)
+
+
+def test_kv_memory_limits_the_plan(monkeypatch):
+    cal = _load(monkeypatch, 2048, 256)
+    cal.kv_hold_tokens = 1 << 20  # long sessions: 3 GiB of KV per layer
+    chosen, _, used = P.solve(_kv_blocks(8), cal, 10 * GiB)
+    assert len(chosen) == 3 and used <= 10 * GiB
+
+
+def test_state_blocks_are_cheap(monkeypatch):
+    cal = _load(monkeypatch, 200_000, 256)
+    # Mamba2 layer: 1 MiB of state per sequence per rank, x4 replicated.
+    mamba = [
+        P.Block("mamba", i, 10 * MiB, 14336, state_bytes=3 * MiB) for i in range(4)
+    ]
+    chosen, _, used = P.solve(mamba + _kv_blocks(4), cal, 10 * GiB)
+    assert chosen == {("mamba", i) for i in range(4)}
+    assert used == 4 * (10 * MiB + 64 * 3 * MiB)
+
+
+def test_old_blocks_ignore_the_load(monkeypatch):
+    plain = P.solve(_blocks(10), _cal(), 2 * GiB)
+    cal = _load(monkeypatch, 200_000, 256, bs=32)
+    cal.ar_s, cal.hbm_bytes_per_s = _cal().ar_s, _cal().hbm_bytes_per_s
+    cal.decode_steps = 100.0
+    assert P.solve(_blocks(10), cal, 2 * GiB) == plain
+    b = _blocks(1)[0]
+    assert P.block_bytes(b, cal) == b.extra_bytes
+    assert P.block_gain_s(b, cal) == pytest.approx(50e-6 - 500 * MiB / 1e14)
+
+
+def test_kv_read_counts_per_request(monkeypatch):
+    cal = _load(monkeypatch, 2048, 256)
+    cal.layer_gain_s, cal.decode_steps = 1e-3, 256.0
+    b = _kv_blocks(1)[0]
+    # Probe at ctx 0: the whole read, on each of the 256 decode steps.
+    assert P.block_gain_s(b, cal) == pytest.approx(
+        1e-3 - 256 * 2176 * KV_EXTRA / 1.8e12
+    )
+
+
+def test_probe_gains_per_kind(monkeypatch):
+    for k in ("VLLM_KNAPSACK_ISL", "VLLM_KNAPSACK_OSL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
+    r = _probe_result(decode_bs=4, ctx=2048)
+    r["step_s"]["rep:attn"] = [1.00e-3] * 3  # 2 attn layers, 50 us each
+    r["step_s"]["rep:mamba"] = [1.08e-3] * 3  # 2 mamba layers, 10 us each
+    blocks = [P.Block("attn" if i % 2 else "mamba", i, 1, 14336) for i in range(10)]
     cal = _cal()
-    cal.h2d_bytes_per_s = 50e9
-    spill, cost = P.kv_spill(cal)
-    # 8 of 10 sessions idle hold 16 GiB; the host takes 8 GiB of it.
-    assert spill == 8 * GiB
-    assert cost == pytest.approx(1 / (8 * 50e9))
-    # Per decode step, OSL converts it; without OSL it is not modeled.
-    monkeypatch.setattr(P, "_objective", "decode step")
-    assert P.kv_spill(cal) == (0, 0.0)
-    monkeypatch.setenv("VLLM_KNAPSACK_OSL", "256")
-    assert P.kv_spill(cal)[1] == pytest.approx(1 / 256 / (8 * 50e9))
-    # Never when the user fixed the KV size, and off by default.
-    monkeypatch.setattr(P, "_assumed", {"kv_bytes": 20 * GiB, "kv_fixed": 1})
-    assert P.kv_spill(cal) == (0, 0.0)
-    monkeypatch.delenv("VLLM_KNAPSACK_KV_OFFLOAD_GIB")
-    monkeypatch.setattr(P, "_assumed", {"kv_bytes": 20 * GiB})
-    assert P.kv_spill(cal) == (0, 0.0)
+    P._apply_probe_gains(cal, r, _vllm_config(), blocks)
+    assert cal.kind_gain_s == pytest.approx({"attn": 50e-6, "mamba": 10e-6})
+    assert cal.layer_gain_s == pytest.approx(50e-6)  # "rep", for other kinds
+    assert cal.probe_kv_tokens == 4 * 2048 and cal.decode_steps == 1
+    assert P.block_gain_s(P.Block("mamba", 0, 1, 14336), cal) == pytest.approx(10e-6)
+    assert P.block_gain_s(P.Block("x", 0, 1, 14336), cal) == pytest.approx(50e-6)
+    # Old results (no "rep:<kind>") keep one gain for every kind.
+    cal = _cal()
+    P._apply_probe_gains(cal, _probe_result(), _vllm_config(), blocks)
+    assert cal.kind_gain_s == {}
+
+
+def test_merge_kind_gains():
+    a = P.Calibration({8: 1e-5}, 1e12, kind_gain_s={"attn": 2e-5, "m": 1e-5})
+    b = P.Calibration({8: 1e-5}, 1e12, kind_gain_s={"attn": 1e-5})
+    c = P.Calibration({8: 1e-5}, 1e12)
+    assert P.merge_calibrations([a, b, c]).kind_gain_s == {"attn": 1e-5, "m": 1e-5}
+
+
+def test_probe_variants_per_kind():
+    assert Q.timing_variants(()) == Q.timing_variants(("attn",))
+    v = Q.timing_variants(("attn", "mamba"))
+    assert v[-2:] == ("rep:attn", "rep:mamba")
+    env = Q._variant_env("rep:mamba", 8)
+    assert env["VLLM_KNAPSACK_PLAN"] == "mamba:0-7"
+    assert Q._variant_env("rep", 8)["VLLM_KNAPSACK_PLAN"] == "*:0-7"
+    assert Q._variant_env("tpdet", 8)["VLLM_KNAPSACK_PLAN"] == "none"
+
+
+def test_layer_overrides_cut_pattern_strings(tmp_path):
+    cfg = dict(
+        num_hidden_layers=6, hybrid_override_pattern="M-M*-M", model_type="abcdef"
+    )
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    o = Q.layer_overrides([str(tmp_path)], 4)
+    assert o == {"num_hidden_layers": 4, "hybrid_override_pattern": "M-M*"}
+
+
+def test_kv_group_padding_matches_vllm():
+    # GDN 36 vs attention 60: groups of 36, attention padded to 72 (~17%).
+    assert P.kv_group_padding_layers({"gdn": 36, "attn": 60}) == {"gdn": 0, "attn": 12}
+    # max < 1.5 x min: groups of the max, the smaller bucket padded.
+    assert P.kv_group_padding_layers({"gdn": 36, "attn": 48}) == {"gdn": 12, "attn": 0}
+    assert P.kv_group_padding_layers({"attn": 61}) == {"attn": 0}
+    g = P.KVGrouping({"gdn": 36, "attn": 36}, kv_bytes_per_token={"attn": 1024})
+    cal = P.Calibration(kv_hold_tokens=1000)
+    assert P.kv_group_padding_bytes(g, cal, {"attn": 24}) == 12 * 1024 * 1000
+
+
+def test_solve_avoids_padded_kv_groups():
+    # GDN 36 + attention 36; each replicated attention layer splits into 2 (+1).
+    grouping = P.KVGrouping(
+        {"gdn": 36, "attn": 36}, kv_bytes_per_token={"attn": GiB // 2}
+    )
+    cal = _cal()
+    cal.layer_gain_s, cal.kv_hold_tokens = 10e-6, 1
+    blocks = [
+        P.Block("attn", i, GiB, 14336, kv_bucket="attn", kv_layers_added=1)
+        for i in range(36)
+    ]
+    budget = int(24.5 * GiB)
+    # Blind to grouping: 24 layers -> attention 60, padded by 12 x 0.5 GiB.
+    assert len(P.solve(blocks, cal, budget)[0]) == 24
+    # 18..24 replicated pad attention past the budget; at 17 (53 < 1.5 x 36)
+    # groups take 53 layers and only the empty GDN bucket pads.
+    chosen, saved, used = P.solve(blocks, cal, budget, grouping=grouping)
+    assert len(chosen) == 17 and used == 17 * GiB
+    assert saved == pytest.approx(17 * 10e-6)
+
+
+def test_head_group_split_shapes():
+    from vllm.model_executor.layers.tp_replication import HeadGroupSplit
+
+    for q, kv, tp, (g, qg, kvg, mult) in [
+        (64, 8, 4, (4, 16, 2, 4.0)),
+        (48, 4, 8, (4, 12, 1, 4.0)),
+        (32, 2, 4, (2, 16, 1, 2.0)),
+        (32, 8, 8, (8, 4, 1, 8.0)),
+    ]:
+        s = HeadGroupSplit(q, kv, tp)
+        assert (s.groups, s.q_heads, s.kv_heads, s.kv_mult) == (g, qg, kvg, mult)
+        if tp <= kv:  # a group is exactly a TP rank's heads
+            assert (s.q_heads, s.kv_heads) == (q // tp, kv // tp)
+        hd, vd = 128, 64
+        width = q * hd + kv * hd + kv * vd
+        seen = torch.zeros(width, dtype=torch.long)
+        for i in range(g):
+            for sl in s.qkv_slices(i, hd, vd):
+                seen[sl] += 1
+            qs, ks, _ = s.qkv_slices(i, hd, vd)
+            assert qs.stop - qs.start == qg * hd and ks.stop - ks.start == kvg * hd
+        assert bool((seen == 1).all())  # every column in exactly one group
+    with pytest.raises(ValueError):
+        HeadGroupSplit(48, 6, 4)  # 6 kv heads do not split into 4 groups
+
+
+def test_group_prefixes_keep_the_layer_index():
+    from vllm.model_executor.layers.tp_replication import group_prefixes
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    names = group_prefixes("model.layers.7.self_attn.attn", 3)
+    assert names[2] == "model.layers.7.self_attn.attn.g2"
+    assert all(extract_layer_index(n) == 7 for n in names)
+
+
+def test_shard_major_permutation_roundtrip():
+    from vllm.model_executor.layers.tp_replication import (
+        inverse_permutation,
+        shard_major_permutation,
+    )
+
+    sections = [8, 8, 4, 4, 2]  # Mamba2 in_proj: z, x, B, C, dt
+    perm = shard_major_permutation(sections, 2)
+    w = torch.arange(26)
+    assert w[perm][:13].tolist() == [
+        0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 20, 21, 24,
+    ]  # fmt: skip
+    assert torch.equal(w[perm][inverse_permutation(perm)], w)
+    weight = torch.randn(26, 5)
+    assert torch.equal(weight[perm][inverse_permutation(perm)], weight)
+    with pytest.raises(ValueError):
+        shard_major_permutation([8, 3], 2)
+
+
+def test_probe_gains_per_replicated_block_3_to_1(monkeypatch):
+    # GLM-5.x-Next pattern KDA, KDA, KDA, MLA: 8 probe layers, 6 KDA + 2 MLA.
+    for k in ("VLLM_KNAPSACK_ISL", "VLLM_KNAPSACK_OSL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
+    r = _probe_result(layers=8, replicated={"kda": 6, "mla": 2})
+    r["step_s"]["rep"] = [0.90e-3] * 3  # 200 us over 8 blocks
+    r["step_s"]["rep:mla"] = [1.00e-3] * 3  # 100 us over the 2 MLA blocks
+    r["step_s"]["rep:kda"] = [0.99e-3] * 3  # 110 us over the 6 KDA blocks
+    # Only the MLA blocks are offered to this plan_blocks call.
+    blocks = [P.Block("mla", i, 1, 14336) for i in range(3, 80, 4)]
+    cal = _cal()
+    P._apply_probe_gains(cal, r, _vllm_config(), blocks)
+    assert cal.layer_gain_s == pytest.approx(200e-6 / 8)
+    assert cal.kind_gain_s == pytest.approx({"mla": 50e-6, "kda": 110e-6 / 6})
+    # Old results without counts: per probe layer (rep) and per offered block.
+    del r["replicated"]
+    cal = _cal()
+    P._apply_probe_gains(cal, r, _vllm_config(), blocks)
+    assert cal.layer_gain_s == pytest.approx(200e-6 / 8)
+    assert cal.kind_gain_s["mla"] == pytest.approx(50e-6)
+
+
+def test_should_replicate_counts_built_blocks(plan_env, monkeypatch):
+    monkeypatch.setattr(P, "_replicated", set())
+    plan_env("*:0-7")
+    for _ in range(2):  # asked twice, counted once
+        for i in range(8):
+            P.should_replicate("mla" if i % 4 == 3 else "kda", i, legacy=False)
+    P.should_replicate("mla", 9, legacy=True)  # past the probe layers
+    assert P.replicated_counts() == {"kda": 6, "mla": 2}
+    ranks = [{"replicated": {"kda": 6, "mla": 2}}, {"replicated": {"kda": 5}}, {}]
+    assert Q.replicated_per_kind(ranks) == {"kda": 6, "mla": 2}

@@ -78,12 +78,17 @@ _FEATURES = (
         "vllm.model_executor.layers.tp_replication_planner",
         "models.dsv41_auto",
     ),
+    # MiniMax-M3 per layer: the pull request plus the head-group split, in place
+    # of models.minimax_m3. It serves newer planner modules, so after dsa_auto.
     (
         "VLLM_KNAPSACK_PLAN",
         "vllm.model_executor.layers.tp_replication_planner",
         "models.minimax_m3_auto",
     ),
 )
+
+# Patches that carry another one's changes in full and replace it.
+_SUPERSEDES = {"models.minimax_m3_auto": ("models.minimax_m3",)}
 
 # What each replication switch needs underneath it (the PRs are stacked).
 _NEEDS = {
@@ -95,13 +100,12 @@ _NEEDS = {
     "VLLM_KNAPSACK_QWEN4EXP_MIXER": ("autotune_patch", "topk_patch"),
     "VLLM_KNAPSACK_MUSE_SPARK_ATTN": ("autotune_patch",),
     "VLLM_KNAPSACK_NEMOTRON_H_MIXER": ("autotune_patch",),
-    # Its model code extends the DSA, DeepSeek-V4.1 and MiniMax-M3 pull requests'.
+    # Its model code extends the DSA and DeepSeek-V4.1 pull requests'.
     "VLLM_KNAPSACK_PLAN": (
         "autotune_patch",
         "topk_patch",
         "models.dsa",
         "models.deepseek_v41",
-        "models.minimax_m3",
     ),
 }
 
@@ -149,6 +153,9 @@ def register() -> None:
                 patches.append(need)
         if patch not in patches:
             patches.append(patch)
+    for patch, replaced in _SUPERSEDES.items():
+        if patch in patches:
+            patches = [p for p in patches if p not in replaced]
     # The base patches are cheap and only take effect under their own switch, so a
     # replication switch can install them (as the PR's model code does).
     for patch in patches:

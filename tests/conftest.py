@@ -13,7 +13,6 @@ from vllm_knapsack_weight_replication.models import (
     dsa_auto,
     dsv41_auto,
     glm5next,
-    minimax_m3,
     minimax_m3_auto,
     muse_spark,
     nemotron_h,
@@ -29,7 +28,8 @@ dsa.apply()
 dsa_auto.apply()
 deepseek_v41.apply()
 dsv41_auto.apply()
-minimax_m3.apply()
+# minimax_m3_auto carries the MiniMax-M3 pull request and replaces minimax_m3, as the
+# plugin does under a plan; after dsa_auto, whose planner modules it updates.
 minimax_m3_auto.apply()
 glm5next.apply()
 muse_spark.apply()
