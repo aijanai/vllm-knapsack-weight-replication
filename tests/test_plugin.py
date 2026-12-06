@@ -134,3 +134,23 @@ def test_dsa_switch_alone_keeps_the_pull_request_version(fresh, monkeypatch):
     plugin.register()
     assert "vllm_knapsack_weight_replication.models.dsa_auto" not in fresh
     assert fresh[-1] == "vllm_knapsack_weight_replication.models.dsa"
+
+
+def test_deterministic_prefill_stays_off_deep_select(monkeypatch):
+    """vLLM 94e09ea83c ranks prefill BF16 logits with DeepSelect outside
+    forward_prefill: under the flag, prefill takes the exact FP32 top-k."""
+    import torch
+    import vllm.envs as envs
+    from vllm.model_executor.layers import indexer_topk
+
+    if not hasattr(indexer_topk.SparseIndexerTopk, "prefill_takes_bf16_logits"):
+        pytest.skip("no prefill DeepSelect path in this vLLM")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False, raising=False)
+    monkeypatch.setattr(envs, "VLLM_DETERMINISTIC_SPARSE_TOPK", False, raising=False)
+    monkeypatch.setattr(indexer_topk, "is_deep_select_supported", lambda *a: True)
+    topk = indexer_topk.SparseIndexerTopk("deep_select")
+    topk._prefill_deep_select = True
+    logits = torch.zeros(4, 256, dtype=torch.bfloat16)
+    assert topk.prefill_takes_bf16_logits(logits, 64, dcp_world_size=1)
+    monkeypatch.setattr(envs, "VLLM_DETERMINISTIC_SPARSE_TOPK", True, raising=False)
+    assert not topk.prefill_takes_bf16_logits(logits, 64, dcp_world_size=1)

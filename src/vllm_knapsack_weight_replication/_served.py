@@ -17,11 +17,7 @@ from collections.abc import Callable, Iterator
 from types import ModuleType
 from typing import Any
 
-from vllm.logger import init_logger
-
 from vllm_knapsack_weight_replication._patching import HookPointMissing
-
-logger = init_logger("vllm.knapsack")
 
 _current: tuple[str, ...] | None = None
 # Model modules this process resolved in the registry.
@@ -65,7 +61,9 @@ def handle(packages: tuple[str, ...], err: HookPointMissing) -> None:
         raise err
     if not any(e is err for _, e in _failed):
         _failed.append((packages, err))
-    logger.warning(
+    from vllm.logger import init_logger
+
+    init_logger("vllm.knapsack").warning(
         "%s Skipped under VLLM_KNAPSACK_PLAN: fatal only when serving %s.",
         err,
         ", ".join(packages),

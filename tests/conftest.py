@@ -58,8 +58,12 @@ for _feature, _module in _MODEL_PATCHES.items():
     with _served.lenient((f"test:{_feature}",)):
         try:
             _module.apply()
-            if hasattr(_module, "manifest"):
-                _transplant.check_manifest(_module.manifest, _feature, imported=True)
+            _manifests = getattr(_module, "MANIFESTS", None)
+            _manifest = getattr(_module, "manifest", None)
+            if _manifests is not None:
+                _manifest = _transplant.pick(_manifests, _feature)
+            if _manifest is not None:
+                _transplant.check_manifest(_manifest, _feature, imported=True)
         except HookPointMissing as err:
             UNFIT[_feature] = str(err)
 

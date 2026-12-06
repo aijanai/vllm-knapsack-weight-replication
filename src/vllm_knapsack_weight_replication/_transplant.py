@@ -142,6 +142,18 @@ def check_manifest(manifest: ModuleType, feature: str, imported: bool = False) -
                 break
 
 
+def pick(manifests: tuple[ModuleType, ...], feature: str) -> ModuleType:
+    """The first manifest (one per vLLM base, newest first) whose base the
+    installed sources match; the newest when none does (its error names it)."""
+    for manifest in manifests:
+        try:
+            check_manifest(manifest, feature, imported=True)
+        except HookPointMissing:
+            continue
+        return manifest
+    return manifests[0]
+
+
 def transplant(mod: ModuleType, entry: dict, feature: str) -> None:
     """Check the installed module against the PR base, then install the PR symbols."""
     done = mod.__dict__.setdefault("_vllm_knapsack_transplanted", set())

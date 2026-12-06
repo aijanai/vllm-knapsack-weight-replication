@@ -64,6 +64,19 @@ def _prefill(original):
     return forward_prefill
 
 
+def _no_prefill_deep_select(original):
+    """vLLM 94e09ea83c ranks prefill BF16 logits with DeepSelect outside
+    forward_prefill, so nothing canonicalizes them: the flag takes FP32."""
+
+    @functools.wraps(original)
+    def prefill_takes_bf16_logits(self, *args, **kwargs):
+        if _exact_backend(self):
+            return False
+        return original(self, *args, **kwargs)
+
+    return prefill_takes_bf16_logits
+
+
 def _checks_backend_first(original):
     @functools.wraps(original)
     def method(self, *args, **kwargs):
@@ -159,6 +172,8 @@ def apply() -> None:
     for name in ("resolve_backend", "takes_bf16_logits", "resolve_prefill_backend"):
         if name in cls.__dict__:
             _patching.wrap_method(cls, name, _checks_backend_first)
+    if "prefill_takes_bf16_logits" in cls.__dict__:
+        _patching.wrap_method(cls, "prefill_takes_bf16_logits", _no_prefill_deep_select)
     # On import: loading a model's modules here would run its patches' checks.
     for name in _FUSED_USERS:
         _transplant.after_import(name, _wrap_fused_user)

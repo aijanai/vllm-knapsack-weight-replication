@@ -15,9 +15,15 @@ masked-MHA gate gives what the DSA pull request already sets.
 
 from vllm_knapsack_weight_replication import _transplant
 from vllm_knapsack_weight_replication.upstream.glm5next_auto import manifest
+from vllm_knapsack_weight_replication.upstream.glm5next_auto_85a import (
+    manifest as manifest_85a,
+)
 
 FLAG = "VLLM_KNAPSACK_PLAN"
 
+# The PR rebased onto each supported vLLM base, newest first.
+MANIFESTS = (manifest, manifest_85a)
+
 
 def apply() -> None:
-    _transplant.apply_manifest(manifest, FLAG)
+    _transplant.apply_manifest(_transplant.pick(MANIFESTS, FLAG), FLAG)

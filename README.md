@@ -115,6 +115,8 @@ vllm serve <model> --tensor-parallel-size 2   # unchanged command
 
 Tested against vLLM main at 85a084c38c (2026-11-25), the base of the pull requests. Newer vLLM builds work while the hook points stay and, for the model pull requests, while the patched symbols keep their source; the error above names the one that moved.
 
+GLM-5.x-Next (`glm5next`, `glm5next_auto`) also carries the pull request rebased onto 94e09ea83c (the vllm/vllm-openai:nightly-94e09ea83c… image): each base has its own copy and manifest (`upstream/glm5next/` for 94e09ea83c, `upstream/glm5next_85a/` for 85a084c38c), and the plugin uses the one whose base hashes the installed vLLM matches. On 94e09ea83c the other features' hash checks pass except `dsa_auto` (DeepseekV32Model.__init__) and Qwen4Exp; the test suite reports which features fit the vLLM it runs against and skips the tests of the others.
+
 ## Tests
 
 The pull requests' own tests run unchanged against an upstream vLLM with the plugin applied, plus the plugin's own tests:
