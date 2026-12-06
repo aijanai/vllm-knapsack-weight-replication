@@ -13,6 +13,7 @@ from vllm_knapsack_weight_replication.models import (
     dsa_auto,
     dsv41_auto,
     glm5next,
+    glm5next_auto,
     minimax_m3,
     minimax_m3_auto,
     muse_spark,
@@ -32,6 +33,7 @@ dsv41_auto.apply()
 minimax_m3.apply()
 minimax_m3_auto.apply()
 glm5next.apply()
+glm5next_auto.apply()
 muse_spark.apply()
 # Qwen4Exp and Nemotron-H patch the same Platform helpers; Nemotron-H's tests
 # check them, so its version goes last.

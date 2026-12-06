@@ -120,6 +120,8 @@ def test_plan_layers_the_planner_on_the_dsa_pull_request(fresh, monkeypatch):
         "vllm_knapsack_weight_replication.models.dsa_auto",
         "vllm_knapsack_weight_replication.models.dsv41_auto",
         "vllm_knapsack_weight_replication.models.minimax_m3_auto",
+        "vllm_knapsack_weight_replication.models.glm5next",
+        "vllm_knapsack_weight_replication.models.glm5next_auto",
     ]
 
 

@@ -82,6 +82,7 @@ _FEATURES = (
         "VLLM_KNAPSACK_PLAN",
         "vllm.model_executor.layers.tp_replication_planner",
         "models.minimax_m3_auto",
+        "models.glm5next_auto",
     ),
 )
 
@@ -95,13 +96,14 @@ _NEEDS = {
     "VLLM_KNAPSACK_QWEN4EXP_MIXER": ("autotune_patch", "topk_patch"),
     "VLLM_KNAPSACK_MUSE_SPARK_ATTN": ("autotune_patch",),
     "VLLM_KNAPSACK_NEMOTRON_H_MIXER": ("autotune_patch",),
-    # Its model code extends the DSA, DeepSeek-V4.1 and MiniMax-M3 pull requests'.
+    # Its model code extends the DSA, DeepSeek-V4.1, MiniMax-M3 and GLM-5.x-Next PRs'.
     "VLLM_KNAPSACK_PLAN": (
         "autotune_patch",
         "topk_patch",
         "models.dsa",
         "models.deepseek_v41",
         "models.minimax_m3",
+        "models.glm5next",
     ),
 }
 
