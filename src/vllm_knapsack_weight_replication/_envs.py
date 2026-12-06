@@ -52,8 +52,9 @@ FLAGS: dict[str, Callable[[], Any]] = {
     "VLLM_KNAPSACK_MUSE_SPARK_ATTN": _flag("VLLM_KNAPSACK_MUSE_SPARK_ATTN"),
     # vllm-project/vllm#66872: Nemotron-H keeps every mixer (Mamba2, attention) whole.
     "VLLM_KNAPSACK_NEMOTRON_H_MIXER": _flag("VLLM_KNAPSACK_NEMOTRON_H_MIXER"),
-    # Per-layer replication (online planner, DSA models so far): "auto" picks the
-    # layers from the probe and the memory budget; "kind:0-3,7;..." names them.
+    # Per-layer replication (online planner: DSA, DeepSeek-V4.1; MiniMax-M3 all or
+    # none): "auto" picks from the probe and the memory budget; "kind:0-3,7;..."
+    # names the layers.
     # Unset: the per-model switches above apply.
     "VLLM_KNAPSACK_PLAN": lambda: os.getenv("VLLM_KNAPSACK_PLAN", ""),
     # `vllm serve` first runs the probe unless a result for the same arguments

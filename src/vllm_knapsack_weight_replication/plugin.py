@@ -78,6 +78,11 @@ _FEATURES = (
         "vllm.model_executor.layers.tp_replication_planner",
         "models.dsv41_auto",
     ),
+    (
+        "VLLM_KNAPSACK_PLAN",
+        "vllm.model_executor.layers.tp_replication_planner",
+        "models.minimax_m3_auto",
+    ),
 )
 
 # What each replication switch needs underneath it (the PRs are stacked).
@@ -90,12 +95,13 @@ _NEEDS = {
     "VLLM_KNAPSACK_QWEN4EXP_MIXER": ("autotune_patch", "topk_patch"),
     "VLLM_KNAPSACK_MUSE_SPARK_ATTN": ("autotune_patch",),
     "VLLM_KNAPSACK_NEMOTRON_H_MIXER": ("autotune_patch",),
-    # Its model code extends the DSA and DeepSeek-V4.1 pull requests'.
+    # Its model code extends the DSA, DeepSeek-V4.1 and MiniMax-M3 pull requests'.
     "VLLM_KNAPSACK_PLAN": (
         "autotune_patch",
         "topk_patch",
         "models.dsa",
         "models.deepseek_v41",
+        "models.minimax_m3",
     ),
 }
 
