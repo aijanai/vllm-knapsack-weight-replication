@@ -16,7 +16,7 @@ import functools
 
 from vllm.logger import init_logger
 
-from vllm_knapsack_weight_replication import _patching, canonical_topk
+from vllm_knapsack_weight_replication import _patching, _transplant, canonical_topk
 from vllm_knapsack_weight_replication.canonical_topk import (
     canonicalize_topk_,
     deterministic_sparse_topk,
@@ -159,10 +159,17 @@ def apply() -> None:
     for name in ("resolve_backend", "takes_bf16_logits", "resolve_prefill_backend"):
         if name in cls.__dict__:
             _patching.wrap_method(cls, name, _checks_backend_first)
+    # On import: loading a model's modules here would run its patches' checks.
     for name in _FUSED_USERS:
-        mod = _patching.optional(name)
-        if mod is not None and hasattr(mod, "use_fused_mqa_topk"):
-            _patching.wrap_function(mod, "use_fused_mqa_topk", _no_fused_when_canonical)
-    qsa = _patching.optional("vllm.models.qwen4_exp.nvidia.ops.qsa_indexer")
-    if qsa is not None and hasattr(qsa, "_topk"):
-        _patching.wrap_function(qsa, "_topk", _qsa_topk)
+        _transplant.after_import(name, _wrap_fused_user)
+    _transplant.after_import("vllm.models.qwen4_exp.nvidia.ops.qsa_indexer", _wrap_qsa)
+
+
+def _wrap_fused_user(mod) -> None:
+    if hasattr(mod, "use_fused_mqa_topk"):
+        _patching.wrap_function(mod, "use_fused_mqa_topk", _no_fused_when_canonical)
+
+
+def _wrap_qsa(mod) -> None:
+    if hasattr(mod, "_topk"):
+        _patching.wrap_function(mod, "_topk", _qsa_topk)

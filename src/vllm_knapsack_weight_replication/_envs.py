@@ -54,7 +54,8 @@ FLAGS: dict[str, Callable[[], Any]] = {
     "VLLM_KNAPSACK_NEMOTRON_H_MIXER": _flag("VLLM_KNAPSACK_NEMOTRON_H_MIXER"),
     # Per-layer replication (online planner: DSA, DeepSeek-V4.1, GLM-5.x-Next
     # MLA, dense Qwen3.5 MLP; MiniMax-M3 all or none): "auto" picks from the probe
-    # and the memory budget; "kind:0-3,7;..." names the layers. Unset: the switches apply.
+    # and the memory budget; "kind:0-3,7;..." names the layers. Unset: the
+    # switches apply.
     "VLLM_KNAPSACK_PLAN": lambda: os.getenv("VLLM_KNAPSACK_PLAN", ""),
     # `vllm serve` first runs the probe unless a result for the same arguments
     # exists (single node). The result is the JSON the "auto" plan reads.
