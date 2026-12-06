@@ -11,7 +11,7 @@ stand in for its few call sites in the model files:
 - in the CUDA model, which defers each MLP's all-reduce to the next input norm,
   the norms, the final norm and the aux hidden-state captures follow each
   layer's own MLP instead of assuming every layer alike.
-The planner modules come from `models.dsa_auto`, applied before this one.
+The planner modules come from `models.planner`, applied before this one.
 """
 
 import functools

@@ -162,6 +162,31 @@ def _disable_shardq(layers) -> None:
             indexer_op.k_cache.use_shardq = False
 
 
+def _use_residual_sequence_parallel(vllm_config: VllmConfig, layers) -> bool:
+    """Whether the residual stream may be token-sharded across TP ranks.
+
+    Never with a replicated attention layer (plan or VLLM_KNAPSACK_DSA_ATTN):
+    it takes every token whole on each rank, and nothing gathers them for it.
+    """
+    parallel_config = vllm_config.parallel_config
+    speculative_config = vllm_config.speculative_config
+    # Preserve LoRA's global row mapping and auxiliary-state layouts.
+    return (
+        envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+        and parallel_config.tensor_parallel_size > 1
+        and parallel_config.pipeline_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        and vllm_config.lora_config is None
+        and vllm_config.attention_config.hisparse_config is None
+        and (
+            speculative_config is None or not speculative_config.uses_aux_hidden_states
+        )
+        and not envs.VLLM_BATCH_INVARIANT
+        and not any(getattr(layer, "replicate_attn", False) for layer in layers)
+    )
+
+
 class DeepseekV32DecoderLayer(torch.nn.Module):
     def __init__(
         self,
@@ -380,20 +405,9 @@ class DeepseekV32Model(torch.nn.Module):
                 skip=("wk_weights_proj", "fused_qkv_a_proj"),
             )
             _disable_shardq(self.layers[self.start_layer : self.end_layer])
-        speculative_config = vllm_config.speculative_config
-        # Preserve LoRA's global row mapping and auxiliary-state layouts.
-        self.shardq_sequence_parallel = (
-            parallel_config.pipeline_parallel_size == 1
-            and vllm_config.lora_config is None
-            and (
-                speculative_config is None
-                or not speculative_config.uses_aux_hidden_states
-            )
-            and not envs.VLLM_BATCH_INVARIANT
-            and all(layer.self_attn.use_shardq for layer in self.layers)
-        )
-        self.shardq_min_tokens = (
-            vllm_config.attention_config.sparse_mla_shard_q_min_tokens
+        self.residual_sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
+        self.use_residual_sequence_parallel = _use_residual_sequence_parallel(
+            vllm_config, self.layers[self.start_layer : self.end_layer]
         )
 
         if get_pp_group().is_last_rank:
@@ -422,9 +436,9 @@ class DeepseekV32Model(torch.nn.Module):
     ) -> torch.Tensor | IntermediateTensors:
         full_num_tokens = positions.shape[0]
         use_sequence_parallel = self.use_sequence_parallel or (
-            self.shardq_sequence_parallel
+            self.use_residual_sequence_parallel
             and is_sequence_parallel_active(
-                True, full_num_tokens, self.shardq_min_tokens
+                True, full_num_tokens, self.residual_sp_min_tokens
             )
         )
         attn_in = None

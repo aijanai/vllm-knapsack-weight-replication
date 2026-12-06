@@ -12,8 +12,8 @@ import pytest
 
 from vllm_knapsack_weight_replication import _transplant
 from vllm_knapsack_weight_replication._patching import HookPointMissing
-from vllm_knapsack_weight_replication.upstream.dsa import manifest as dsa
-from vllm_knapsack_weight_replication.upstream.dsa_auto import manifest as dsa_auto
+from vllm_knapsack_weight_replication.models import dsa as dsa_patch
+from vllm_knapsack_weight_replication.models import dsa_auto as dsa_auto_patch
 from vllm_knapsack_weight_replication.upstream.dsv41 import manifest as dsv41
 from vllm_knapsack_weight_replication.upstream.dsv41_auto import manifest as dsv41_auto
 from vllm_knapsack_weight_replication.upstream.minimax_m3 import manifest as minimax_m3
@@ -23,12 +23,18 @@ from vllm_knapsack_weight_replication.upstream.minimax_m3_auto import (
 from vllm_knapsack_weight_replication.upstream.nemotronh_auto import (
     manifest as nemotronh_auto,
 )
+from vllm_knapsack_weight_replication.upstream.planner import manifest as planner
+
+# The multi-base features: the manifest of the installed vLLM base.
+dsa = _transplant.pick(dsa_patch.MANIFESTS, "dsa")
+dsa_auto = _transplant.pick(dsa_auto_patch.MANIFESTS, "dsa_auto")
 
 # minimax_m3 is replaced by minimax_m3_auto in the test process (see conftest).
 MANIFESTS = {"dsa": dsa, "dsv41": dsv41}
 # Applied after their PRs, in this order (conftest): a later feature's symbols
 # and served modules win where two list the same.
 LAYERED = {
+    "planner": planner,
     "dsa_auto": dsa_auto,
     "dsv41_auto": dsv41_auto,
     "minimax_m3_auto": minimax_m3_auto,
@@ -79,7 +85,12 @@ def test_symbols_are_the_pull_request_version(entry):
         fn = inspect.unwrap(getattr(value, "__func__", value))
         if "old_init" in fn.__code__.co_freevars:  # support_torch_compile wrapper
             fn = fn.__closure__[fn.__code__.co_freevars.index("old_init")].cell_contents
-        assert fn.__code__.co_filename.endswith(entry["file"]), name
+        if not fn.__code__.co_filename.endswith(entry["file"]):
+            # Another PR installed the same source (dsa and glm5next share
+            # SparseMLACommonImpl.__init__ on 94e).
+            other = _transplant.symbol_sources(open(fn.__code__.co_filename).read())
+            assert other[name][0] == pr[name][0], name
+            continue
         assert fn.__code__.co_firstlineno >= pr[name][2], name
 
 
@@ -195,3 +206,47 @@ def test_minimax_m3_auto_carries_the_pull_request():
             continue
         for name, base_hash in entry["symbols"].items():
             assert mine["symbols"][name] == base_hash, name
+
+
+def test_only_the_planner_serves_the_planner_modules():
+    """One planner copy: no *_auto manifest serves its own."""
+    served = {e["module"] for e in planner.ENTRIES if e.get("new_module")}
+    assert "vllm.model_executor.layers.tp_replication_planner" in served
+    for manifest in (dsa_auto, dsv41_auto, minimax_m3_auto, nemotronh_auto):
+        assert not served & {e["module"] for e in manifest.ENTRIES}
+
+
+def test_a_class_decorator_wrapper_stays_around_the_new_method(tmp_path, monkeypatch):
+    """Like support_torch_compile: the wrapper's closure calls the original
+    __init__; the transplant puts the PR's version there and keeps the wrapper."""
+    body = (
+        "def deco(cls):\n"
+        "    old_init = cls.__init__\n"
+        "    def __init__(self, *a, **k):\n"
+        "        old_init(self, *a, **k)\n"
+        "        self.wrapped = True\n"
+        "    cls.__init__ = __init__\n"
+        "    return cls\n"
+        "@deco\n"
+        "class M:\n"
+        "    def __init__(self):\n"
+        "        self.v = {}\n"
+    )
+    src = tmp_path / "fake_deco_mod.py"
+    src.write_text(body.format("'base'"))
+    pr = tmp_path / "pr_deco.py"
+    pr.write_text(body.format("'pr'"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    mod = importlib.import_module("fake_deco_mod")
+    base = _transplant.symbol_sources(src.read_text())
+    entry = {
+        "module": "fake_deco_mod",
+        "file": str(pr),
+        "symbols": {"M.__init__": base["M.__init__"][1]},
+    }
+    wrapper = mod.M.__dict__["__init__"]
+    _transplant.transplant(mod, entry, "TEST")
+    m = mod.M()
+    assert mod.M.__dict__["__init__"] is wrapper
+    assert m.v == "pr" and m.wrapped
+    sys.modules.pop("fake_deco_mod", None)

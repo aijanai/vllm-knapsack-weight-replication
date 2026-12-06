@@ -424,6 +424,9 @@ def _plan_minimax_attn_replication(
             _param_bytes(attn.o_proj),
             main,
             ar_bytes,
+            config.index_topk_blocks * config.index_block_size,
+            # A dense `first` holds no index keys: none to price then.
+            index,
         ),
         vllm_config,
         main * (end - start)

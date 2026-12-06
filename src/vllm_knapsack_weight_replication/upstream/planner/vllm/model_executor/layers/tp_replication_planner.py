@@ -55,6 +55,12 @@ class Block:
     # split adds there (g - 1 for g head groups); see KVGrouping.
     kv_bucket: str = ""
     kv_layers_added: int = 0
+    # Context tokens per sequence a decode step reads of `kv_bytes_per_token`
+    # (sparse attention's top-k window); 0: the whole context.
+    kv_read_tokens_cap: int = 0
+    # Bytes per context token a decode step reads on top of plain TP without
+    # holding them (e.g. index keys read once per head group); never capped.
+    read_bytes_per_token: int = 0
 
 
 @dataclass(frozen=True)
@@ -170,14 +176,24 @@ def extra_read_bytes(block: Block, cal: Calibration, measured: bool) -> float:
     the part beyond them is taken off; this assumes the read time is linear in
     the bytes, as decode attention at these sizes is bandwidth-bound.
     """
-    if not block.kv_bytes_per_token and not block.state_bytes:
+    if not (
+        block.kv_bytes_per_token or block.state_bytes or block.read_bytes_per_token
+    ):
         return 0.0
     bs = max(envs.VLLM_KNAPSACK_DECODE_BS, 1)
-    kv_tokens, seqs = bs * decode_ctx_tokens(), float(bs)
+    ctx, seqs = decode_ctx_tokens(), float(bs)
+    probe_ctx = cal.probe_kv_tokens / cal.probe_seqs if cal.probe_seqs else 0.0
+    cap = block.kv_read_tokens_cap or math.inf
+    kv_tokens, all_tokens = bs * min(ctx, cap), bs * ctx
     if measured:
-        kv_tokens = max(kv_tokens - cal.probe_kv_tokens, 0.0)
+        kv_tokens = max(kv_tokens - cal.probe_seqs * min(probe_ctx, cap), 0.0)
+        all_tokens = max(all_tokens - cal.probe_kv_tokens, 0.0)
         seqs = max(seqs - cal.probe_seqs, 0.0)
-    return kv_tokens * block.kv_bytes_per_token + seqs * block.state_bytes
+    return (
+        kv_tokens * block.kv_bytes_per_token
+        + all_tokens * block.read_bytes_per_token
+        + seqs * block.state_bytes
+    )
 
 
 def block_gain_s(block: Block, cal: Calibration) -> float:
@@ -272,7 +288,7 @@ def _fit_grouping(
 
     candidates = [chosen]
     pad = _padding_delta(chosen, cal, grouping)
-    if pad > 0:
+    if 0 < pad < total:
         candidates.append(
             _knapsack(items, cal, budget_bytes - pad, total - pad, spill_s_per_byte)
         )
@@ -521,7 +537,8 @@ def draft_memory(
     )
     dm = getattr(sc, "draft_model_config", None)
     if dm is None or str(dm.model) == str(mc.model):
-        n = getattr(mc.hf_config, "num_nextn_predict_layers", 0) or 1
+        text = getattr(mc, "hf_text_config", mc.hf_config)
+        n = getattr(text, "num_nextn_predict_layers", 0) or 1
         weights = (
             checkpoint_bytes(vllm_config, mtp_only=True) if with_mtp_weights else 0
         )
@@ -642,7 +659,8 @@ def checkpoint_bytes(vllm_config, mtp_only: bool = False) -> int:
     from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
     mc = vllm_config.model_config
-    n = mc.hf_config.num_hidden_layers
+    # Multimodal configs keep the decoder's layer count in their text config.
+    n = getattr(mc, "hf_text_config", mc.hf_config).num_hidden_layers
     with_mtp = vllm_config.speculative_config is not None
     layer = re.compile(r"\.layers\.(\d+)\.")
 
@@ -784,7 +802,8 @@ def apply_probe(cal: Calibration, vllm_config, blocks: Iterable[Block] = ()) -> 
     cal.act_peak_bytes = max(result["reserve_bytes"].values())
     # Real decoder layers past the probe's take the size of its last one.
     lb = result["layer_bytes"]
-    n = vllm_config.model_config.hf_config.num_hidden_layers
+    mc = vllm_config.model_config
+    n = getattr(mc, "hf_text_config", mc.hf_config).num_hidden_layers
     if lb and vllm_config.parallel_config.pipeline_parallel_size == 1:
         cal.tp_weight_bytes = result["other_weight_bytes"] + sum(
             lb[min(i, len(lb) - 1)] for i in range(n)
@@ -814,7 +833,7 @@ def _apply_probe_gains(
     """Per-layer gain and fixed cost from the probe, per request when
     VLLM_KNAPSACK_ISL/OSL say what a request is, else per decode step.
 
-    A request = ceil(ISL / max_num_batched_tokens) prefill chunks + OSL decode
+    A request = ISL / max_num_batched_tokens prefill chunks + OSL decode
     steps. Replicating any layer turns the canonical sparse top-k on and ShardQ
     off: a fixed cost, "tpdet_noshardq" - "tp". Per-layer gain: that - "rep".
     Per kind, from "rep:<kind>" (only that kind replicated). Gains are per
@@ -882,7 +901,9 @@ def _apply_probe_gains(
     isl, osl = envs.VLLM_KNAPSACK_ISL, envs.VLLM_KNAPSACK_OSL
     if isl or osl:
         mbt = result.get("mbt") or vllm_config.scheduler_config.max_num_batched_tokens
-        chunks = math.ceil(isl / mbt) if isl and result.get("prefill_s") else 0
+        # A chunk's gain scales with its tokens (GEMMs, all-reduce bytes): a
+        # request prefills ISL tokens, not ceil(ISL / mbt) full chunks.
+        chunks = isl / mbt if isl and result.get("prefill_s") else 0
         # Under speculative decoding a step verifies 1 + k tokens per request
         # (as the probe measured it) and emits 1 + the accepted ones.
         accept = envs.VLLM_KNAPSACK_SPEC_ACCEPT
@@ -892,7 +913,7 @@ def _apply_probe_gains(
                 "VLLM_KNAPSACK_SPEC_ACCEPT; assuming no draft token accepted."
             )
         steps = osl / (1 + max(accept, 0.0))
-        _objective = f"request ({chunks} prefill chunks + {steps:.0f} decode steps)"
+        _objective = f"request ({chunks:.2f} prefill chunks + {steps:.0f} decode steps)"
     else:
         chunks, steps = 0, 1
         _objective = "decode step (no VLLM_KNAPSACK_ISL/OSL)"

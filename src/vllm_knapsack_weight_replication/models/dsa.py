@@ -7,14 +7,22 @@ rank; MoE/MLP stay tensor-parallel.
 
 The PR edits constructors and forward passes inside the model files, so its
 version of each changed symbol is transplanted in memory when vLLM imports the
-module (see `_transplant`); the list is in `upstream/dsa/manifest.py`.
+module (see `_transplant`); the list is in `upstream/dsa/manifest.py` (vLLM
+94e09ea83c, where a replicated layer also keeps residual sequence parallelism
+off) and `upstream/dsa_85a/manifest.py` (85a084c38c).
 """
 
 from vllm_knapsack_weight_replication import _transplant
 from vllm_knapsack_weight_replication.upstream.dsa import manifest
+from vllm_knapsack_weight_replication.upstream.dsa_85a import (
+    manifest as manifest_85a,
+)
 
 FLAG = "VLLM_KNAPSACK_DSA_ATTN"
 
+# The pull request rebased onto each supported vLLM base, newest first.
+MANIFESTS = (manifest, manifest_85a)
+
 
 def apply() -> None:
-    _transplant.apply_manifest(manifest, FLAG)
+    _transplant.apply_manifest(_transplant.pick(MANIFESTS, FLAG), FLAG)

@@ -119,6 +119,7 @@ def test_plan_layers_the_planner_on_the_dsa_pull_request(fresh, monkeypatch):
         "vllm_knapsack_weight_replication.models.deepseek_v41",
         "vllm_knapsack_weight_replication.models.glm5next",
         "vllm_knapsack_weight_replication.models.nemotron_h",
+        "vllm_knapsack_weight_replication.models.planner",
         "vllm_knapsack_weight_replication.models.dsa_auto",
         "vllm_knapsack_weight_replication.models.dsv41_auto",
         "vllm_knapsack_weight_replication.models.minimax_m3_auto",
@@ -171,3 +172,31 @@ def test_deterministic_prefill_stays_off_deep_select(monkeypatch):
     assert topk.prefill_takes_bf16_logits(logits, 64, dcp_world_size=1)
     monkeypatch.setattr(envs, "VLLM_DETERMINISTIC_SPARSE_TOPK", True, raising=False)
     assert not topk.prefill_takes_bf16_logits(logits, 64, dcp_world_size=1)
+
+
+@pytest.mark.parametrize(
+    "plan, counts, installs",
+    [("", None, True), ("auto", {}, False), ("auto", {"dsa_attn": 3}, True)],
+)
+def test_synced_autotune_waits_for_a_plan_that_replicates(
+    monkeypatch, plan, counts, installs
+):
+    """Under a plan the switch is applied after the model build, and only when
+    the plan replicated a block: an empty plan keeps plain TP's autotune."""
+    from types import SimpleNamespace
+
+    from vllm_knapsack_weight_replication import autotune_patch, tp_synced_autotune
+
+    monkeypatch.setenv("VLLM_TRITON_SYNC_AUTOTUNE_TP", "1")
+    monkeypatch.setenv("VLLM_KNAPSACK_PLAN", plan)
+    calls: list[int] = []
+    monkeypatch.setattr(tp_synced_autotune, "install", lambda: calls.append(1))
+    planner = SimpleNamespace(replicated_counts=lambda: counts)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.layers.tp_replication_planner", planner
+    )
+    autotune_patch.apply()
+    if plan:
+        assert calls == []
+        autotune_patch.after_plan()
+    assert bool(calls) == installs

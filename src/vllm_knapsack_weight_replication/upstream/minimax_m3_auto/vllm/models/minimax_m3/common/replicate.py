@@ -132,12 +132,16 @@ def attention_blocks(
     o_proj_rank_bytes: int,
     main_kv_bytes_per_token: int,
     ar_bytes: int,
+    sparse_window_tokens: int = 0,
+    index_bytes_per_token: int = 0,
 ) -> list:
     """Planner blocks of `layer_ids`, sized from a plain-TP layer's shards.
 
     Extra weights: the q/k/v rows a replicated layer adds, plus o_proj whole.
     Extra KV: (kv_mult - 1) x a TP rank's main KV; the index keys, one shared
-    vector per token, do not grow.
+    vector per token, do not grow. A sparse layer's decode reads at most
+    `sparse_window_tokens` of that KV (top-k blocks x block size), but every
+    head group's indexer reads all index keys: g - 1 more reads per step.
     """
     from vllm.model_executor.layers.tp_replication_planner import Block
 
@@ -148,7 +152,19 @@ def attention_blocks(
         sparse = i in sparse_ids
         rows = qkv_head_rows(split, sparse, True) - qkv_head_rows(split, sparse, False)
         extra = round(rows * qkv_bytes_per_head_row) + o_extra
-        blocks.append(Block(KIND, i, extra, ar_bytes, kv_bytes_per_token=kv_extra))
+        blocks.append(
+            Block(
+                KIND,
+                i,
+                extra,
+                ar_bytes,
+                kv_bytes_per_token=kv_extra,
+                kv_read_tokens_cap=sparse_window_tokens if sparse else 0,
+                read_bytes_per_token=(
+                    (split.groups - 1) * index_bytes_per_token if sparse else 0
+                ),
+            )
+        )
     return blocks
 
 

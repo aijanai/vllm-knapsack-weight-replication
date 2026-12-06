@@ -403,6 +403,14 @@ class NemotronHMambaDecoderLayer(nn.Module):
         # groups); the switch alone keeps one full state, as before.
         tp_size = get_tensor_model_parallel_world_size()
         split = replicate and bool(tp_replication_planner.mode()) and tp_size > 1
+        if split and mamba_in_proj_row_blocked(config, quant_config, f"{prefix}.mixer"):
+            tp_replication_planner.logger.warning(
+                "TP replication: %s.mixer stays plain TP: its in_proj is "
+                "block-quantized, and the head-group row permutation would cross "
+                "the scale blocks.",
+                prefix,
+            )
+            replicate = split = False
         self.mixer = MambaMixer2(
             hidden_size=config.hidden_size,
             ssm_state_size=config.ssm_state_size,
@@ -537,6 +545,34 @@ def _attn_proj_bytes(config, quant_config, prefix: str, whole: bool) -> int:
         return rows * config.hidden_size * torch.get_default_dtype().itemsize
 
 
+def scales_block_rows(params, rows: int) -> bool:
+    """Whether a weight scale groups output rows in blocks (FP8 128x128: shape
+    [rows / 128, cols / 128]); per-tensor, per-row and NVFP4/MXFP8 do not."""
+    return any(
+        "scale" in name and p.dim() == 2 and 1 < p.shape[0] < rows for name, p in params
+    )
+
+
+def mamba_in_proj_row_blocked(config, quant_config, prefix: str) -> bool:
+    """Whether a Mamba2 in_proj's quantization blocks its output rows, which
+    the head-group split permutes (shard-major [z, x, B, C, dt])."""
+    if quant_config is None:
+        return False
+    inter = config.mamba_num_heads * config.mamba_head_dim
+    rows = 2 * inter + 2 * config.n_groups * config.ssm_state_size
+    rows += config.mamba_num_heads
+    try:
+        with torch.device("meta"):
+            proj = ColumnParallelLinear(
+                config.hidden_size, rows, bias=config.use_bias,
+                quant_config=quant_config, prefix=f"{prefix}.in_proj",
+                disable_tp=True,
+            )  # fmt: skip
+    except Exception:  # A quant method that cannot build on meta.
+        return bool(getattr(quant_config, "weight_block_size", None))
+    return scales_block_rows(proj.named_parameters(), rows)
+
+
 def _mamba_state_bytes(vllm_config) -> int:
     """Mamba2 state bytes per sequence of one layer on one rank."""
     import math
@@ -636,6 +672,8 @@ def _plan_nemotronh_replication(vllm_config, config, prefix: str) -> None:
     for i in mamba_idx:
         cfg = _layer_config(config, i)
         layer_prefix = f"{prefix}.layers.{i}.mixer"
+        if mamba_in_proj_row_blocked(cfg, quant_config, layer_prefix):
+            continue  # stays plain TP (logged when the layer is built)
         try:
             extra = _mamba_weight_bytes(cfg, quant_config, layer_prefix, tp, True)
         except ValueError:
@@ -884,7 +922,7 @@ class NemotronHModel(nn.Module, EagleModelMixin):
         legacy = envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER
         if supported and tp_replication_planner.mode() == "auto":
             if legacy:
-                tp_replication_planner.logger.info(
+                tp_replication_planner.logger.warning(
                     "TP replication: VLLM_KNAPSACK_NEMOTRON_H_MIXER under "
                     'VLLM_KNAPSACK_PLAN="auto" replicates every layer; not planned.'
                 )

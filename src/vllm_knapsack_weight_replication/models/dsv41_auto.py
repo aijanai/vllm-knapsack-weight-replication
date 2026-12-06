@@ -6,7 +6,7 @@ Layered on the DeepSeek-V4.1 pull request (`models.deepseek_v41`): its decoder
 layer asks the plan instead of the global switch, the first layer of each PP
 stage offers the rest to the planner, and the mega-attention and specialized
 decode gates account for a plan. The planner modules and the wrappers come
-from `models.dsa_auto`, applied before this one.
+from `models.planner`, applied before this one.
 """
 
 from vllm_knapsack_weight_replication import _transplant

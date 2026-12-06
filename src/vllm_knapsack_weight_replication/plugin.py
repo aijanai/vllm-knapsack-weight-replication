@@ -68,7 +68,12 @@ _FEATURES = (
         "models.nemotron_h",
     ),
     # The online planner (per-layer plans); not an upstream pull request.
-    # dsa_auto serves the planner modules, so it goes first.
+    # models.planner serves the one planner copy, so it goes first.
+    (
+        "VLLM_KNAPSACK_PLAN",
+        "vllm.model_executor.layers.tp_replication_planner",
+        "models.planner",
+    ),
     (
         "VLLM_KNAPSACK_PLAN",
         "vllm.model_executor.layers.tp_replication_planner",
@@ -80,7 +85,7 @@ _FEATURES = (
         "models.dsv41_auto",
     ),
     # MiniMax-M3 per layer: the pull request plus the head-group split, in place
-    # of models.minimax_m3. It serves newer planner modules, so after dsa_auto.
+    # of models.minimax_m3.
     (
         "VLLM_KNAPSACK_PLAN",
         "vllm.model_executor.layers.tp_replication_planner",

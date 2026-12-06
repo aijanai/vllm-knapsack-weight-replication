@@ -182,10 +182,38 @@ def transplant(mod: ModuleType, entry: dict, feature: str) -> None:
             value = scope[attr]
             if hasattr(value, "__qualname__") and callable(value):
                 value.__qualname__ = name
-            setattr(getattr(mod, owner), attr, value)
+            _install(getattr(mod, owner), attr, value, name)
         else:
             exec(_compile(src, start, filename, flags), mod.__dict__)
     done.add(feature)
+
+
+def _wrapped_cell(func: Any, qualname: str, depth: int = 4) -> Any:
+    """The closure cell holding `qualname` under a decorator's wrapper, if any."""
+    for cell in getattr(func, "__closure__", None) or ():
+        try:
+            inner = cell.cell_contents
+        except ValueError:  # empty cell
+            continue
+        if getattr(inner, "__qualname__", None) == qualname and callable(inner):
+            return cell
+        if depth and callable(inner) and getattr(inner, "__closure__", None):
+            found = _wrapped_cell(inner, qualname, depth - 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _install(cls: Any, attr: str, value: Any, qualname: str) -> None:
+    """Replace cls.attr; a class decorator's wrapper (e.g. support_torch_compile
+    around __init__) is kept and the new function goes beneath it."""
+    current = cls.__dict__.get(attr)
+    if getattr(current, "__qualname__", qualname) != qualname:
+        cell = _wrapped_cell(current, qualname)
+        if cell is not None:
+            cell.cell_contents = value
+            return
+    setattr(cls, attr, value)
 
 
 class _Finder:

@@ -7,9 +7,12 @@ The module itself is `tp_synced_autotune` (the PR's file, unchanged), exposed as
 - vllm/triton_utils/__init__.py installs it when the flag is set -> `apply()`;
 - Worker.init_device calls `configure()` once the parallel layout is known;
 - Mamba's `launch_autotuned` keys its config cache on `syncing()`.
+Under VLLM_KNAPSACK_PLAN the switch is deferred to `after_plan()`.
 """
 
 import functools
+import os
+import sys
 from typing import Any
 
 from vllm_knapsack_weight_replication import _envs, _patching, tp_synced_autotune
@@ -46,5 +49,20 @@ def apply() -> None:
         getattr(helpers, "_autotuned_configs", None), _SyncAwareConfigs
     ):
         helpers._autotuned_configs = _SyncAwareConfigs()
-    if _envs.get("VLLM_TRITON_SYNC_AUTOTUNE_TP"):
+    if _envs.get("VLLM_TRITON_SYNC_AUTOTUNE_TP") and not _planned():
+        tp_synced_autotune.install()
+
+
+def _planned() -> bool:
+    return bool(os.getenv("VLLM_KNAPSACK_PLAN", "").strip())
+
+
+def after_plan() -> None:
+    """Under VLLM_KNAPSACK_PLAN, the switch waits for the model build (where
+    the plan is decided) and applies only if a block was replicated: an empty
+    plan keeps plain TP's own autotune (and Inductor's) untouched."""
+    if not (_planned() and _envs.get("VLLM_TRITON_SYNC_AUTOTUNE_TP")):
+        return
+    planner = sys.modules.get("vllm.model_executor.layers.tp_replication_planner")
+    if planner is not None and planner.replicated_counts():
         tp_synced_autotune.install()

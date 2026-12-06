@@ -630,7 +630,13 @@ def test_layer_overrides_cut_pattern_strings(tmp_path):
     )
     (tmp_path / "config.json").write_text(json.dumps(cfg))
     o = Q.layer_overrides([str(tmp_path)], 4)
-    assert o == {"num_hidden_layers": 4, "hybrid_override_pattern": "M-M*"}
+    assert o["num_hidden_layers"] == 4 and len(o) == 2
+    # Applied as vLLM applies hf_overrides (config.update), the pattern reads back.
+    from transformers import NemotronHConfig
+
+    c = NemotronHConfig(hybrid_override_pattern="M-M*-M")
+    c.update(o)
+    assert c.hybrid_override_pattern == "M-M*"
 
 
 def test_kv_group_padding_matches_vllm():
@@ -768,3 +774,123 @@ def test_should_replicate_counts_built_blocks(plan_env, monkeypatch):
     assert P.replicated_counts() == {"kda": 6, "mla": 2}
     ranks = [{"replicated": {"kda": 6, "mla": 2}}, {"replicated": {"kda": 5}}, {}]
     assert Q.replicated_per_kind(ranks) == {"kda": 6, "mla": 2}
+
+
+def test_sparse_kv_read_is_capped_by_the_topk_window(monkeypatch):
+    # MiniMax-like sparse layer: decode reads at most the top-k window of KV.
+    cal = _load(monkeypatch, 200_000, 256)
+    capped = P.Block("attn", 0, 0, 14336, kv_bytes_per_token=KV_EXTRA,
+                     kv_read_tokens_cap=2048)  # fmt: skip
+    full = P.Block("attn", 1, 0, 14336, kv_bytes_per_token=KV_EXTRA)
+    assert P.extra_read_bytes(capped, cal, False) == 2048 * KV_EXTRA
+    assert P.extra_read_bytes(full, cal, False) == (200_000 + 128) * KV_EXTRA
+    # The cap holds the memory term: the whole context stays resident.
+    assert P.block_bytes(capped, cal) == P.block_bytes(full, cal)
+    # Measured gains already paid the probe's (capped) reads.
+    cal.probe_kv_tokens, cal.probe_seqs = 4096, 1
+    assert P.extra_read_bytes(capped, cal, True) == 0.0
+    cal = _load(monkeypatch, 1024, 0)
+    cal.probe_kv_tokens, cal.probe_seqs = 512, 1
+    assert P.extra_read_bytes(capped, cal, True) == 512 * KV_EXTRA
+
+
+def test_uncapped_read_bytes_grow_with_context(monkeypatch):
+    # Index keys read once per head group: read every step, never held.
+    cal = _load(monkeypatch, 8192, 0, bs=2)
+    b = P.Block("attn", 0, 0, 14336, kv_bytes_per_token=KV_EXTRA,
+                kv_read_tokens_cap=2048, read_bytes_per_token=400)  # fmt: skip
+    assert P.extra_read_bytes(b, cal, False) == 2 * (2048 * KV_EXTRA + 8192 * 400)
+    assert P.block_bytes(b, cal) == cal.kv_hold_tokens * KV_EXTRA
+
+
+def test_probe_prefill_chunks_scale_with_isl(monkeypatch):
+    # ISL 1024 with 4096-token chunks: a quarter of a chunk's gain, not a whole.
+    monkeypatch.setenv("VLLM_KNAPSACK_ISL", "1024")
+    monkeypatch.setenv("VLLM_KNAPSACK_OSL", "10")
+    monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
+    cal = _cal()
+    P._apply_probe_gains(cal, _probe_result(), _vllm_config())
+    assert cal.layer_gain_s == pytest.approx(0.25 * 0.03 + 10 * 50e-6)
+    assert cal.fixed_cost_s == pytest.approx(0.25 * 0.02 + 10 * 100e-6)
+
+
+def test_layer_overrides_cut_the_text_config(tmp_path):
+    # MiniMax-M3 VL: the decoder sits in text_config, with nested per-layer lists.
+    cfg = dict(
+        architectures=["MiniMaxM3SparseForConditionalGeneration"],
+        text_config=dict(
+            num_hidden_layers=6,
+            moe_layer_freq=[0, 0, 1, 1, 1, 1],
+            sparse_attention_config=dict(
+                sparse_topk_blocks=16, sparse_attention_freq=[1] * 6
+            ),
+        ),
+        vision_config=dict(num_hidden_layers=32),
+        quantization_config=dict(ignored_layers=["a"] * 6),
+    )
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    assert Q.layer_overrides([str(tmp_path)], 4) == {
+        "text_config": {
+            "num_hidden_layers": 4,
+            "moe_layer_freq": [0, 0, 1, 1],
+            "sparse_attention_config": {"sparse_attention_freq": [1] * 4},
+        }
+    }
+    assert Q.probe_kinds([str(tmp_path)]) == ("minimax_attn",)
+
+
+def test_layer_overrides_cut_an_llm_config_without_layer_count(tmp_path):
+    # Nemotron 3.5 Super VL: llm_config has layers_block_type, no num_hidden_layers.
+    types = ["mamba", "moe", "mamba", "attention", "moe", "mamba"]
+    cfg = dict(
+        architectures=["NemotronH_Omni_Reasoning_V3"],
+        llm_config=dict(
+            architectures=["NemotronHForCausalLM"], layers_block_type=types
+        ),
+        vision_config=dict(num_hidden_layers=32),
+    )
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    o = Q.layer_overrides([str(tmp_path)], 4)
+    assert list(o) == ["llm_config"] and o["llm_config"]["num_hidden_layers"] == 4
+    # Applied as vLLM applies a nested override: the pattern reads back.
+    from transformers import NemotronHConfig, PreTrainedConfig
+    from vllm.config.model import ModelConfig
+
+    outer = PreTrainedConfig()
+    outer.llm_config = NemotronHConfig(layers_block_type=types)
+    ModelConfig._apply_dict_overrides(outer, o)
+    assert outer.llm_config.num_hidden_layers == 4
+    assert outer.llm_config.hybrid_override_pattern == "MEM*"
+    assert Q.probe_kinds([str(tmp_path)]) == ("nemotronh_attn", "nemotronh_mamba")
+    # A text-only Nemotron-H is found through its own architecture.
+    text_only = {"architectures": ["NemotronHForCausalLM"], "num_hidden_layers": 2}
+    (tmp_path / "config.json").write_text(json.dumps(text_only))
+    assert Q.probe_kinds([str(tmp_path)]) == ("nemotronh_attn", "nemotronh_mamba")
+
+
+def test_decoder_layers_skip_the_vision_tower():
+    vision = torch.nn.ModuleList(torch.nn.Linear(1, 1) for _ in range(32))
+    decoder = torch.nn.ModuleList(torch.nn.Linear(1, 1) for _ in range(4))
+    model = torch.nn.Module()
+    model.vision_tower = torch.nn.Module()
+    model.vision_tower.layers = vision
+    model.language_model = torch.nn.Module()
+    model.language_model.layers = decoder
+    mc = SimpleNamespace(
+        hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace(num_hidden_layers=4)
+    )
+    assert Q.decoder_layers(model, SimpleNamespace(model_config=mc)) is decoder
+
+
+def test_shard_major_index_repeats_whole_parts():
+    from vllm.model_executor.layers.tp_replication import (
+        shard_major_index,
+        shard_major_permutation,
+    )
+
+    assert torch.equal(shard_major_index([4, 2], 2), shard_major_permutation([4, 2], 2))
+    # Parts 1 and 2 whole in every group, as TP ranks repeat B/C (n_groups < tp).
+    idx = shard_major_index([4, 2, 2], 2, whole=(1, 2))
+    assert idx.tolist() == [0, 1, 4, 5, 6, 7, 2, 3, 4, 5, 6, 7]
+    with pytest.raises(ValueError):
+        shard_major_index([4, 3], 2)

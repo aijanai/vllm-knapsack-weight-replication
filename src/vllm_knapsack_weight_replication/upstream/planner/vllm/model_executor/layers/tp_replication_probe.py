@@ -55,18 +55,56 @@ PROBE_KINDS: dict[str, tuple[str, ...]] = {
     # Two kinds, so each gain is per layer of that kind in the cut model,
     # not per decoder layer.
     "NemotronHForCausalLM": ("nemotronh_attn", "nemotronh_mamba"),
+    "NemotronH_Omni_Reasoning_V3": ("nemotronh_attn", "nemotronh_mamba"),
+    # One kind: "rep" times it; listed so the VL checkpoint is recognized.
+    "MiniMaxM3SparseForConditionalGeneration": ("minimax_attn",),
 }
 
+# Sub-configs holding the decoder of multimodal checkpoints, in lookup order.
+TEXT_CONFIG_KEYS = ("text_config", "llm_config", "language_config")
 
-def probe_kinds(serve_args: list[str]) -> tuple[str, ...]:
-    """The block kinds PROBE_KINDS declares for the served model's architecture."""
+
+def _model_config(serve_args: list[str]) -> dict:
     from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
     path = _arg(serve_args, "--model") or next(
         a for a in serve_args if not a.startswith("-")
     )
-    config = get_hf_file_to_dict("config.json", path, _arg(serve_args, "--revision"))
-    for arch in (config or {}).get("architectures") or ():
+    return (
+        get_hf_file_to_dict("config.json", path, _arg(serve_args, "--revision")) or {}
+    )
+
+
+def _num_layers(config: dict) -> int | None:
+    """Decoder layers of a (sub-)config: num_hidden_layers, else the length of
+    its per-layer type list (Nemotron-H's layers_block_type)."""
+    n = config.get("num_hidden_layers")
+    if n is None:
+        types = config.get("layers_block_type") or config.get("layer_types")
+        n = len(types) if isinstance(types, list) else None
+    return n
+
+
+def text_config_key(config: dict) -> str | None:
+    """The sub-config the decoder lives in, or None when it is top-level."""
+    if _num_layers(config) is not None:
+        return None
+    for key in TEXT_CONFIG_KEYS:
+        sub = config.get(key)
+        if isinstance(sub, dict) and _num_layers(sub) is not None:
+            return key
+    return None
+
+
+def probe_kinds(serve_args: list[str]) -> tuple[str, ...]:
+    """The block kinds PROBE_KINDS declares for the served model's architecture
+    (the checkpoint's, else its text config's)."""
+    config = _model_config(serve_args)
+    key = text_config_key(config)
+    archs = list(config.get("architectures") or ())
+    if key is not None:
+        archs += config[key].get("architectures") or ()
+    for arch in archs:
         if arch in PROBE_KINDS:
             return PROBE_KINDS[arch]
     return ()
@@ -100,18 +138,15 @@ def config_fields(vllm_config) -> dict:
 
 def record_after_profile(worker, reserve_bytes: int) -> None:
     """In a probe server, write this rank's memory: the reserve besides weights
-    and KV, and the weights split into decoder layers and the rest."""
+    and KV, and the weights split into decoder layers and the rest; and the
+    blocks it built whole, per kind."""
     out = os.environ.get("VLLM_KNAPSACK_PROBE_OUT")
     if not out:
         return
-    import torch.nn as nn
+    from vllm.model_executor.layers.tp_replication_planner import replicated_counts
 
     model = worker.get_model()
-    layers = next(
-        (m for n, m in model.named_modules() if n.endswith("layers")
-         and isinstance(m, nn.ModuleList)),
-        nn.ModuleList(),
-    )  # fmt: skip
+    layers = decoder_layers(model, worker.vllm_config)
     layer_bytes = [
         sum(p.numel() * p.element_size() for p in layer.parameters())
         for layer in layers
@@ -124,9 +159,26 @@ def record_after_profile(worker, reserve_bytes: int) -> None:
                 reserve_bytes=int(reserve_bytes),
                 layer_bytes=layer_bytes,
                 other_weight_bytes=weights - sum(layer_bytes),
+                replicated=replicated_counts(),
             ),
             f,
         )
+
+
+def decoder_layers(model, vllm_config):
+    """The decoder's layer list: of the ModuleLists named "*layers", the one
+    with the text config's layer count (a vision tower has its own), else the
+    first."""
+    import torch.nn as nn
+
+    mc = vllm_config.model_config
+    n = getattr(mc, "hf_text_config", mc.hf_config).num_hidden_layers
+    lists = [
+        m
+        for name, m in model.named_modules()
+        if name.endswith("layers") and isinstance(m, nn.ModuleList)
+    ]
+    return next((m for m in lists if len(m) == n), lists[0] if lists else [])
 
 
 def load_result(vllm_config) -> dict | None:
@@ -229,25 +281,68 @@ def without_shardq(serve_args: list[str]) -> list[str]:
     return [*_without(serve_args, name), name, json.dumps(cfg)]
 
 
-def layer_overrides(serve_args: list[str], layers: int) -> dict:
-    """hf_overrides that cut the model to `layers` decoder layers, per-layer
-    config lists (e.g. GLM-5.3's indexer_types) and layer pattern strings
-    (e.g. Nemotron-H's hybrid_override_pattern) included."""
-    from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+def _layer_types(key: str, value: list) -> list:
+    """An override is set as an attribute, past the config's __init__: remap
+    legacy layer type names ("mamba", "attention") as __init__ would."""
+    if key not in ("layers_block_type", "layer_types"):
+        return value
+    try:
+        from transformers.configuration_utils import remap_legacy_layer_types
+    except ImportError:
+        return value
+    return remap_legacy_layer_types(value)
 
-    path = _arg(serve_args, "--model") or next(
-        a for a in serve_args if not a.startswith("-")
-    )
-    config = get_hf_file_to_dict("config.json", path, _arg(serve_args, "--revision"))
-    n = (config or {}).get("num_hidden_layers")
-    overrides: dict = {"num_hidden_layers": layers}
-    for key, value in (config or {}).items():
+
+def _pattern(key: str, value: str) -> tuple[str, object]:
+    """Nemotron-H's hybrid_override_pattern is a read-only property in newer
+    transformers: override the layer list it is derived from instead."""
+    if key == "hybrid_override_pattern":
+        try:
+            from transformers import NemotronHConfig
+        except ImportError:
+            return key, value
+        prop = getattr(NemotronHConfig, key, None)
+        if isinstance(prop, property) and prop.fset is None:
+            return "layers_block_type", NemotronHConfig._pattern_to_list(value)
+    return key, value
+
+
+def _cut(config: dict, n: int | None, layers: int, nested: bool) -> dict:
+    out: dict = {}
+    for key, value in config.items():
         per_layer = isinstance(value, list) or (
             isinstance(value, str) and key.endswith("pattern")
         )
         if per_layer and n and len(value) == n:
-            overrides[key] = value[:layers]
-    return overrides
+            if isinstance(value, list):
+                out[key] = _layer_types(key, value[:layers])
+            else:
+                out.update([_pattern(key, value[:layers])])
+        elif (
+            # e.g. MiniMax-M3's sparse_attention_config.sparse_attention_freq
+            nested
+            and isinstance(value, dict)
+            and key != "quantization_config"
+            and (sub := _cut(value, n, layers, False))
+        ):
+            out[key] = sub
+    return out
+
+
+def layer_overrides(serve_args: list[str], layers: int) -> dict:
+    """hf_overrides that cut the model to `layers` decoder layers, per-layer
+    config lists (e.g. GLM-5.3's indexer_types) and layer pattern strings
+    (e.g. Nemotron-H's hybrid_override_pattern) included. Multimodal
+    checkpoints are cut in their text config (`text_config`, `llm_config`):
+    vLLM applies a nested dict override to the nested config."""
+    config = _model_config(serve_args)
+    key = text_config_key(config)
+    if key is None:
+        cut = _cut(config, _num_layers(config), layers, False)
+        return {"num_hidden_layers": layers, **cut}
+    sub = config[key]
+    cut = _cut(sub, _num_layers(sub), layers, True)
+    return {key: {"num_hidden_layers": layers, **cut}}
 
 
 def _variant_env(variant: str, layers: int, out: str = "") -> dict:
@@ -428,6 +523,15 @@ def run_bench(
     return dict(step_s=per_sample_s("decode"), prefill_s=per_sample_s("prefill"))
 
 
+def replicated_per_kind(ranks: list[dict]) -> dict[str, int]:
+    """Per kind, the most blocks any rank built whole (absent in old records)."""
+    out: dict[str, int] = {}
+    for r in ranks:
+        for kind, n in (r.get("replicated") or {}).items():
+            out[kind] = max(out.get(kind, 0), n)
+    return out
+
+
 def _local_ranks(out: str) -> list[dict]:
     ranks = []
     for path in sorted(glob.glob(f"{out}.rank*.json")):
@@ -520,6 +624,9 @@ def main(argv: list[str] | None = None) -> str:
             for i in range(len(tp_ranks[0]["layer_bytes"]))
         ],
         other_weight_bytes=max(r["other_weight_bytes"] for r in tp_ranks),
+        # Blocks the all-replicated server built whole, per kind: gains are
+        # per block of them, not per decoder layer.
+        replicated=replicated_per_kind(mem["rep"]["ranks"]),
         # Every timed sample of every run; None on headless nodes.
         step_s={
             v: None if a.headless else [t for r in rs for t in r["step_s"]]

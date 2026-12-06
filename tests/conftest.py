@@ -25,6 +25,7 @@ from vllm_knapsack_weight_replication.models import (
     muse_spark,
     nemotron_h,
     nemotronh_auto,
+    planner,
     qwen3_5,
     qwen4exp,
     qwen35_auto,
@@ -37,6 +38,8 @@ topk_patch.apply()
 # Applied as the plan does (a misfit warns), so one vLLM can test every feature
 # that fits it; the tests of a feature that does not are skipped.
 _MODEL_PATCHES = {
+    # The one planner copy every *_auto feature reads.
+    "planner": planner,
     "qwen3_5": qwen3_5,
     "dsa": dsa,
     "dsa_auto": dsa_auto,

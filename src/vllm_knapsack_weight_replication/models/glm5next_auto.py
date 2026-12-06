@@ -6,7 +6,7 @@ Layered on the GLM-5.x-Next pull request (`models.glm5next`): each MLA layer
 asks the plan instead of VLLM_KNAPSACK_GLM5NEXT_MIXER, the first MLA layer of
 each PP stage offers the rest to the planner, and a plan turns ShardQ off on
 every MLA layer. KDA layers keep the switch. The planner modules and the
-wrappers come from `models.dsa_auto`, applied before this one.
+wrappers come from `models.planner`, applied before this one.
 
 The pull request's edits to modules DSA models share are inert for them: the
 MLA wrapper's top-k sort is off unless a GLM-5.x-Next layer sets it, and the
