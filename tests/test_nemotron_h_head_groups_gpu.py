@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Nemotron-H attention split into head groups (VLLM_KNAPSACK_PLAN) on one GPU.
+"""Nemotron-H layers split into head groups (VLLM_KNAPSACK_PLAN) on one GPU.
 
 A tiny random Nemotron-H (Mamba2 + attention + MLP) generates greedily twice at
-TP=1: plain, and with every attention layer planned and split into the head
-groups a TP=2 rank would hold (two KV sub-layers of one kv head each, two
-kernel calls per layer, outputs concatenated before o_proj). Same weights, so
-the tokens and their logprobs must match: the split only regroups the heads.
+TP=1: plain, and with every attention and/or Mamba2 layer planned and split
+into the head groups a TP=2 rank would hold (two KV or state sub-layers, two
+kernel calls per layer, outputs concatenated before o_proj/out_proj). Same
+weights, so the tokens and their logprobs must match: the split only regroups
+the heads.
 """
 
 import pytest
@@ -79,8 +80,11 @@ def _generate(model: str, eager: bool) -> list:
 
 
 # Eager, and compiled with CUDA graphs (the serving path).
+# Attention alone, or with Mamba2 (with the fake TP=2 an unsplit attention
+# layer would be sharded, so Mamba2 is not split alone here).
+@pytest.mark.parametrize("plan", ["nemotronh_attn:0-5", "*:0-5"])
 @pytest.mark.parametrize("eager", [True, False])
-def test_head_groups_generate_like_one_call(tmp_path, monkeypatch, eager):
+def test_head_groups_generate_like_one_call(tmp_path, monkeypatch, eager, plan):
     from triton.runtime.autotuner import Autotuner
 
     from vllm.model_executor.models import nemotron_h
@@ -104,7 +108,7 @@ def test_head_groups_generate_like_one_call(tmp_path, monkeypatch, eager):
     # Split as at TP=2, on one GPU: the layer asks for the groups of TP=2, and
     # the platform sizes the KV page for the groups' kv heads.
     monkeypatch.setattr(tp_replication_planner, "_plan", {})
-    monkeypatch.setenv("VLLM_KNAPSACK_PLAN", "nemotronh_attn:0-5")
+    monkeypatch.setenv("VLLM_KNAPSACK_PLAN", plan)
     monkeypatch.setattr(
         nemotron_h,
         "attn_head_groups",
@@ -118,17 +122,28 @@ def test_head_groups_generate_like_one_call(tmp_path, monkeypatch, eager):
     monkeypatch.setattr(
         interface, "_attn_kv_heads_per_rank", lambda cfg: KV_HEADS // GROUPS
     )
-    built = []
+    built, built_mamba = [], []
     init = nemotron_h.NemotronHAttention.__init__
+    init_mamba = nemotron_h.MambaMixer2.__init__
 
     def record(self, *args, **kwargs):
         init(self, *args, **kwargs)
-        built.append(self)
+        if self.head_groups is not None:
+            built.append(self)
+
+    def record_mamba(self, *args, **kwargs):
+        init_mamba(self, *args, **kwargs)
+        if self.head_groups:
+            built_mamba.append(self)
 
     monkeypatch.setattr(nemotron_h.NemotronHAttention, "__init__", record)
+    monkeypatch.setattr(nemotron_h.MambaMixer2, "__init__", record_mamba)
     split = _generate(model, eager)
 
     assert len(built) == 2
+    assert len(built_mamba) == (0 if plan.startswith("nemotronh_attn") else 2)
+    for mixer in built_mamba:
+        assert [g.prefix.rpartition(".")[2] for g in mixer.groups] == ["g0", "g1"]
     for attn in built:
         assert attn.head_groups is not None and list(attn.attn) == ["g0", "g1"]
         for sub in attn.attn.values():

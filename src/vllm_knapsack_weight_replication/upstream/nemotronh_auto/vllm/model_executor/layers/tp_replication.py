@@ -155,16 +155,28 @@ def shard_major_permutation(sections: Sequence[int], groups: int) -> torch.Tenso
     `sections`: output rows of each part (e.g. Mamba2 in_proj [z, x, B, C, dt]),
     each split evenly into `groups`. `w[perm]` is [z_0, x_0, ..., dt_0, z_1, ...].
     """
-    if any(n % groups for n in sections):
+    return shard_major_index(sections, groups)
+
+
+def shard_major_index(
+    sections: Sequence[int], groups: int, whole: Iterable[int] = ()
+) -> torch.Tensor:
+    """`shard_major_permutation`, except that every group takes all rows of the
+    parts listed in `whole` (as TP ranks repeat Mamba2's B/C when n_groups < tp),
+    so the index may repeat rows: `w[index]` has the groups' rows in order."""
+    whole = set(whole)
+    if any(n % groups for k, n in enumerate(sections) if k not in whole):
         raise ValueError(f"sections {list(sections)} do not split into {groups}")
     offsets = [0]
     for n in sections:
         offsets.append(offsets[-1] + n)
-    parts = [
-        torch.arange(off + i * (n // groups), off + (i + 1) * (n // groups))
-        for i in range(groups)
-        for off, n in zip(offsets, sections)
-    ]
+    parts = []
+    for i in range(groups):
+        for k, (off, n) in enumerate(zip(offsets, sections)):
+            lo, size = (
+                (off, n) if k in whole else (off + i * (n // groups), n // groups)
+            )
+            parts.append(torch.arange(lo, lo + size))
     return torch.cat(parts) if parts else torch.empty(0, dtype=torch.long)
 
 

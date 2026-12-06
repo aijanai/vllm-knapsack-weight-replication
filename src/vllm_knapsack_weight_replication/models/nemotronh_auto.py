@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The online planner on Nemotron-H: per-layer attention replication.
+"""The online planner on Nemotron-H: per-layer attention and Mamba2 replication.
 
 Layered on the Nemotron-H pull request (`models.nemotron_h`): under
 VLLM_KNAPSACK_PLAN its attention layers ask the plan (kind `nemotronh_attn`).
 A replicated layer keeps whole qkv/o projections and holds its KV as TP-rank
 head groups (`<prefix>.attn.g<i>`), so the KV manager only sees more layers of
-the plain-TP spec. Mamba2 mixers keep VLLM_KNAPSACK_NEMOTRON_H_MIXER for now.
+the plain-TP spec. Mamba2 mixers likewise (kind `nemotronh_mamba`): whole
+in_proj/out_proj, state as TP-rank sub-layers `<prefix>.g<i>`.
 
 This feature also serves the planner modules in their newer version (KV and
 state costs, hybrid KV grouping, head-group split); it is applied after

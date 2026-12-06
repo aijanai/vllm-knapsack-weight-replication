@@ -398,6 +398,11 @@ class NemotronHMambaDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        replicate = replicate_mixer(MAMBA_KIND, layer_idx, config)
+        # Under a plan a replicated mixer keeps TP-rank state sub-layers (head
+        # groups); the switch alone keeps one full state, as before.
+        tp_size = get_tensor_model_parallel_world_size()
+        split = replicate and bool(tp_replication_planner.mode()) and tp_size > 1
         self.mixer = MambaMixer2(
             hidden_size=config.hidden_size,
             ssm_state_size=config.ssm_state_size,
@@ -414,7 +419,8 @@ class NemotronHMambaDecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.mixer",
-            replicate=replicate_mixer(MAMBA_KIND, layer_idx, config),
+            replicate=replicate,
+            head_groups=tp_size if split else 0,
         )
 
         self.norm = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)
@@ -453,16 +459,17 @@ def _replication_supported(parallel_config) -> bool:
 def replicate_mixer(kind: str, layer_idx: int, config) -> bool:
     """Whether layer `layer_idx`'s mixer of `kind` is built whole on every rank.
 
-    Unset plan: VLLM_KNAPSACK_NEMOTRON_H_MIXER for every mixer. Under a plan,
-    attention follows it (MTP layers never: their KV is not split) and Mamba2
-    keeps the switch until its state is split per layer.
+    Unset plan: VLLM_KNAPSACK_NEMOTRON_H_MIXER for every mixer. Under a plan
+    (other than "none") the switch means every layer, split into head groups;
+    else the plan decides. MTP layers are never split.
     """
     legacy = envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER
-    if kind == MAMBA_KIND or not tp_replication_planner.mode():
+    m = tp_replication_planner.mode()
+    if not m:
         return legacy
-    if layer_idx >= config.num_hidden_layers:
+    if layer_idx >= config.num_hidden_layers or m == "none":
         return False
-    return should_replicate(kind, layer_idx, legacy)
+    return legacy or should_replicate(kind, layer_idx, legacy)
 
 
 def _layer_config(config, layer_idx: int):
@@ -539,12 +546,50 @@ def _mamba_state_bytes(vllm_config) -> int:
     return sum(math.prod(s) * d.itemsize for s, d in zip(shapes, dtypes))
 
 
-def _plan_nemotronh_replication(vllm_config, config, prefix: str) -> None:
-    """Offer this PP stage's attention layers to the "auto" planner.
+def _mamba_weight_bytes(config, quant_config, prefix: str, tp: int, whole: bool) -> int:
+    """Weight bytes of one Mamba2 mixer on one rank: whole with head groups
+    (shard-major in_proj, B/C repeated when n_groups < tp), or a TP shard."""
+    from vllm.model_executor.layers.mamba.mamba_mixer2_groups import (
+        mamba2_group_rows,
+    )
 
-    A replicated layer adds its whole-minus-shard qkv/o bytes and (g - 1) more
-    TP-rank KV sub-layers ("attn" bucket); the KV grouping holds the plain-TP
-    attention (MTP included) and Mamba2 layer counts, so padding is charged.
+    heads, inter = (
+        config.mamba_num_heads,
+        config.mamba_num_heads * config.mamba_head_dim,
+    )
+    dims = (inter, config.n_groups, config.ssm_state_size, heads)
+    in_rows = mamba2_group_rows(*dims, tp).numel()
+    conv_rows = mamba2_group_rows(*dims, tp, conv=True).numel()
+    share = 1 if whole else tp
+    itemsize = torch.get_default_dtype().itemsize
+    # conv1d (+ bias) and the norm at the model dtype; A, D, dt_bias in fp32.
+    small = (conv_rows * (config.conv_kernel + 1) + inter) * itemsize + 3 * heads * 4
+    try:
+        with torch.device("meta"):
+            projs = (
+                ColumnParallelLinear(
+                    config.hidden_size, in_rows, bias=config.use_bias,
+                    quant_config=quant_config, prefix=f"{prefix}.in_proj",
+                    disable_tp=whole,
+                ),
+                RowParallelLinear(
+                    inter, config.hidden_size, bias=config.use_bias,
+                    quant_config=quant_config, prefix=f"{prefix}.out_proj",
+                    disable_tp=whole,
+                ),
+            )  # fmt: skip
+        big = sum(p.numel() * p.element_size() for m in projs for p in m.parameters())
+    except Exception:  # A quant method that cannot build on meta.
+        big = (in_rows + inter) * config.hidden_size * itemsize // share
+    return big + small // share
+
+
+def _plan_nemotronh_replication(vllm_config, config, prefix: str) -> None:
+    """Offer this PP stage's attention and Mamba2 layers to the "auto" planner.
+
+    A replicated layer adds its whole-minus-shard weights and g - 1 more TP-rank
+    KV ("attn") or state ("mamba") sub-layers; the KV grouping holds the
+    plain-TP attention (MTP included) and Mamba2 counts, so padding is charged.
     """
     from vllm.distributed.utils import get_pp_indices
 
@@ -555,8 +600,7 @@ def _plan_nemotronh_replication(vllm_config, config, prefix: str) -> None:
     pp = get_pp_group()
     start, end = get_pp_indices(len(pattern), pp.rank_in_group, pp.world_size)
     attn_idx = [i for i in range(start, end) if pattern[i] == "*"]
-    if not attn_idx:
-        return
+    mamba_idx = [i for i in range(start, end) if pattern[i] == "M"]
     sc = vllm_config.speculative_config
     verify = 1 + (sc.num_speculative_tokens if sc is not None else 0)
     itemsize = torch.get_default_dtype().itemsize
@@ -587,10 +631,29 @@ def _plan_nemotronh_replication(vllm_config, config, prefix: str) -> None:
                 kv_layers_added=split.groups - 1,
             )
         )
-    if not blocks:
-        return
     num_mamba = sum(1 for c in pattern if c == "M")
     mamba_state = _mamba_state_bytes(vllm_config) if num_mamba else 0
+    for i in mamba_idx:
+        cfg = _layer_config(config, i)
+        layer_prefix = f"{prefix}.layers.{i}.mixer"
+        try:
+            extra = _mamba_weight_bytes(cfg, quant_config, layer_prefix, tp, True)
+        except ValueError:
+            continue  # heads or B/C groups do not split into TP-rank groups
+        extra -= _mamba_weight_bytes(cfg, quant_config, layer_prefix, tp, False)
+        blocks.append(
+            tp_replication_planner.Block(
+                MAMBA_KIND,
+                i,
+                extra,
+                ar_bytes,
+                state_bytes=(tp - 1) * mamba_state,
+                kv_bucket="mamba",
+                kv_layers_added=tp - 1,
+            )
+        )
+    if not blocks:
+        return
     num_attn = sum(1 for c in pattern if c == "*")
     if sc is not None and sc.method == "mtp":
         mtp = getattr(config, "mtp_hybrid_override_pattern", "") or ""
@@ -818,13 +881,20 @@ class NemotronHModel(nn.Module, EagleModelMixin):
 
         self.config = config
         supported = _replication_supported(parallel_config)
+        legacy = envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER
         if supported and tp_replication_planner.mode() == "auto":
-            _plan_nemotronh_replication(vllm_config, config, prefix)
-        # Unset plan: the switch alone, as before.
-        replicating = envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER or any(
-            replicate_mixer(ATTN_KIND, i, config)
+            if legacy:
+                tp_replication_planner.logger.info(
+                    "TP replication: VLLM_KNAPSACK_NEMOTRON_H_MIXER under "
+                    'VLLM_KNAPSACK_PLAN="auto" replicates every layer; not planned.'
+                )
+            else:
+                _plan_nemotronh_replication(vllm_config, config, prefix)
+        kinds = {"*": ATTN_KIND, "M": MAMBA_KIND}
+        replicating = any(
+            replicate_mixer(kinds[c], i, config)
             for i, c in enumerate(config.hybrid_override_pattern)
-            if c == "*"
+            if c in kinds
         )
         if replicating and not supported:
             raise NotImplementedError(
@@ -1074,10 +1144,11 @@ class NemotronHForCausalLM(
         hf_config = vllm_config.model_config.hf_config
         intermediate_size = hf_config.mamba_num_heads * hf_config.mamba_head_dim
 
-        # Replicated Mamba2 mixers keep the full conv/SSM state on every rank.
+        # Replicated Mamba2 mixers keep the full conv/SSM state on every rank;
+        # under a plan they keep TP-rank head-group sub-layers instead.
         tp_size = (
             1
-            if envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER
+            if envs.VLLM_KNAPSACK_NEMOTRON_H_MIXER and not tp_replication_planner.mode()
             else parallel_config.tensor_parallel_size
         )
         base_shape = MambaStateShapeCalculator.mamba2_state_shape(

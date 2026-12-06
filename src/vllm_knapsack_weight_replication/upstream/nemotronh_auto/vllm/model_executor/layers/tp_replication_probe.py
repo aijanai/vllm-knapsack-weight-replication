@@ -52,8 +52,8 @@ REPLICATE_NONE = "none"
 # Block kinds the probe times one by one, per architecture (config.json
 # "architectures"); a model with one kind needs no entry, "rep" times it.
 PROBE_KINDS: dict[str, tuple[str, ...]] = {
-    # Two kinds, so attention's gain is per attention layer of the cut model,
-    # not per decoder layer; Mamba2 follows its switch until it gets a plan.
+    # Two kinds, so each gain is per layer of that kind in the cut model,
+    # not per decoder layer.
     "NemotronHForCausalLM": ("nemotronh_attn", "nemotronh_mamba"),
 }
 
