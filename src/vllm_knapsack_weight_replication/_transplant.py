@@ -24,6 +24,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from vllm_knapsack_weight_replication import _served
 from vllm_knapsack_weight_replication._patching import HookPointMissing
 
 _PKG = Path(__file__).resolve().parent
@@ -109,12 +110,8 @@ def _future_flags(text: str) -> int:
 _MANGLED = re.compile(r"\.__\w*[^_\W]\b")
 
 
-def transplant(mod: ModuleType, entry: dict, feature: str) -> None:
-    """Check the installed module against the PR base, then install the PR symbols."""
-    done = mod.__dict__.setdefault("_vllm_knapsack_transplanted", set())
-    if feature in done:
-        return
-    installed = symbol_sources(Path(mod.__file__).read_text())
+def _check(entry: dict, installed_text: str, feature: str) -> None:
+    installed = symbol_sources(installed_text)
     moved = [
         name
         for name, base_hash in entry["symbols"].items()
@@ -122,10 +119,47 @@ def transplant(mod: ModuleType, entry: dict, feature: str) -> None:
     ]
     if moved:
         raise HookPointMissing(
-            f"vllm-knapsack-weight-replication ({feature}): {mod.__name__} "
+            f"vllm-knapsack-weight-replication ({feature}): {entry['module']} "
             f"differs from the pull request base in {', '.join(moved)}; this vLLM "
             "version is not supported (see README, Compatibility). Nothing was patched."
         )
+
+
+def check_manifest(manifest: ModuleType, feature: str, imported: bool = False) -> None:
+    """The hash check of the manifest's modules, from their files (those not
+    imported yet unless `imported`: the import hook checked those)."""
+    for entry in manifest.ENTRIES:
+        if entry.get("new_module") or (entry["module"] in sys.modules and not imported):
+            continue
+        top, *rest = entry["module"].split(".")
+        spec = importlib.util.find_spec(top)
+        if spec is None or not spec.submodule_search_locations:
+            continue
+        path = Path(next(iter(spec.submodule_search_locations)), *rest)
+        for candidate in (path.with_suffix(".py"), path / "__init__.py"):
+            if candidate.is_file():
+                _check(entry, candidate.read_text(), feature)
+                break
+
+
+def pick(manifests: tuple[ModuleType, ...], feature: str) -> ModuleType:
+    """The first manifest (one per vLLM base, newest first) whose base the
+    installed sources match; the newest when none does (its error names it)."""
+    for manifest in manifests:
+        try:
+            check_manifest(manifest, feature, imported=True)
+        except HookPointMissing:
+            continue
+        return manifest
+    return manifests[0]
+
+
+def transplant(mod: ModuleType, entry: dict, feature: str) -> None:
+    """Check the installed module against the PR base, then install the PR symbols."""
+    done = mod.__dict__.setdefault("_vllm_knapsack_transplanted", set())
+    if feature in done:
+        return
+    _check(entry, Path(mod.__file__).read_text(), feature)
     pr_file = _PKG / entry["file"]
     pr_text = pr_file.read_text()
     pr = symbol_sources(pr_text)
@@ -202,6 +236,7 @@ def _install_finder() -> None:
 def after_import(name: str, callback: Callable[[ModuleType], None]) -> None:
     """Run callback(module) once `name` is imported (now, if it already is)."""
     _install_finder()
+    callback = _served.guard(callback)
     _finder.after.setdefault(name, []).append(callback)
     if name in sys.modules:
         callback(sys.modules[name])
@@ -210,6 +245,7 @@ def after_import(name: str, callback: Callable[[ModuleType], None]) -> None:
 def apply_manifest(manifest: ModuleType, feature: str) -> None:
     """Serve the PR's new modules and transplant its changed symbols."""
     _install_finder()
+    _served.note_manifest(manifest, feature)
     for entry in manifest.ENTRIES:
         if entry.get("new_module"):
             path = _PKG / entry["file"]

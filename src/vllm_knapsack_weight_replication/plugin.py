@@ -12,7 +12,8 @@ import sys
 
 from vllm.logger import init_logger
 
-from vllm_knapsack_weight_replication import _envs
+from vllm_knapsack_weight_replication import _envs, _served
+from vllm_knapsack_weight_replication._patching import HookPointMissing
 
 logger = init_logger("vllm.knapsack")
 _applied = False
@@ -83,6 +84,16 @@ _FEATURES = (
         "vllm.model_executor.layers.tp_replication_planner",
         "models.minimax_m3_auto",
     ),
+    (
+        "VLLM_KNAPSACK_PLAN",
+        "vllm.model_executor.layers.tp_replication_planner",
+        "models.glm5next_auto",
+    ),
+    (
+        "VLLM_KNAPSACK_PLAN",
+        "vllm.model_executor.layers.tp_replication_planner",
+        "models.qwen35_auto",
+    ),
 )
 
 # What each replication switch needs underneath it (the PRs are stacked).
@@ -95,15 +106,49 @@ _NEEDS = {
     "VLLM_KNAPSACK_QWEN4EXP_MIXER": ("autotune_patch", "topk_patch"),
     "VLLM_KNAPSACK_MUSE_SPARK_ATTN": ("autotune_patch",),
     "VLLM_KNAPSACK_NEMOTRON_H_MIXER": ("autotune_patch",),
-    # Its model code extends the DSA, DeepSeek-V4.1 and MiniMax-M3 pull requests'.
+    # Its model code extends the DSA, DeepSeek-V4.1, MiniMax-M3, GLM-5.x-Next and
+    # Qwen3.5 PRs'.
     "VLLM_KNAPSACK_PLAN": (
         "autotune_patch",
         "topk_patch",
+        "models.qwen3_5",
         "models.dsa",
         "models.deepseek_v41",
         "models.minimax_m3",
+        "models.glm5next",
     ),
 }
+
+
+# Model patches the plan installs for every model: (their model packages, the
+# switch naming that model). See `_served`: fatal only when serving that model.
+_QWEN3_5 = ("vllm.models.qwen3_5", "vllm.model_executor.models.qwen3_5")
+_MODELS = {
+    "models.qwen3_5": (_QWEN3_5, "VLLM_KNAPSACK_QWEN3_5_FFN"),
+    "models.qwen35_auto": (_QWEN3_5, "VLLM_KNAPSACK_QWEN3_5_FFN"),
+    "models.dsa": (("vllm.models.deepseek_v32",), "VLLM_KNAPSACK_DSA_ATTN"),
+    "models.dsa_auto": (("vllm.models.deepseek_v32",), "VLLM_KNAPSACK_DSA_ATTN"),
+    "models.deepseek_v41": (("vllm.models.deepseek_v41",), "VLLM_KNAPSACK_DSV41_MIXER"),
+    "models.dsv41_auto": (("vllm.models.deepseek_v41",), "VLLM_KNAPSACK_DSV41_MIXER"),
+    "models.minimax_m3": (("vllm.models.minimax_m3",), "VLLM_KNAPSACK_MINIMAX_M3_ATTN"),
+    "models.minimax_m3_auto": (
+        ("vllm.models.minimax_m3",),
+        "VLLM_KNAPSACK_MINIMAX_M3_ATTN",
+    ),
+    "models.glm5next": (("vllm.models.glm5next",), "VLLM_KNAPSACK_GLM5NEXT_MIXER"),
+    "models.glm5next_auto": (
+        ("vllm.models.glm5next",),
+        "VLLM_KNAPSACK_GLM5NEXT_MIXER",
+    ),
+}
+
+
+def _lenient_packages(patch: str) -> tuple[str, ...] | None:
+    """The model packages of a patch only the plan asked for; None: strict."""
+    if not _on(_envs.FLAGS["VLLM_KNAPSACK_PLAN"]().strip()) or patch not in _MODELS:
+        return None
+    packages, switch = _MODELS[patch]
+    return None if _on(_envs.FLAGS[switch]()) else packages
 
 
 def _ships(module: str) -> bool:
@@ -151,7 +196,17 @@ def register() -> None:
             patches.append(patch)
     # The base patches are cheap and only take effect under their own switch, so a
     # replication switch can install them (as the PR's model code does).
+    lenient = {p: _lenient_packages(p) for p in patches}
+    if any(lenient.values()):
+        _served.install()
     for patch in patches:
-        _import(f"vllm_knapsack_weight_replication.{patch}").apply()
+        packages = lenient[patch]
+        with _served.lenient(packages):
+            try:
+                _import(f"vllm_knapsack_weight_replication.{patch}").apply()
+            except HookPointMissing as err:
+                if packages is None:
+                    raise
+                _served.handle(packages, err)
     if patches:
         logger.info("vllm-knapsack-weight-replication applied: %s", ", ".join(patches))

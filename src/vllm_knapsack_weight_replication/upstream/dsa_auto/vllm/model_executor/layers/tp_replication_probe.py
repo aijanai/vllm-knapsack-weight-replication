@@ -6,7 +6,8 @@ A small copy of the server (the same `vllm serve` arguments, dummy weights,
 `--layers` decoder layers, no drafter) is measured in five variants: plain TP,
 with and without ShardQ (which replication turns off); plain TP with the
 canonical sparse top-k that replication forces, with and without ShardQ; every
-replicable block replicated. The planner gets:
+replicable block replicated; and, for models with several block kinds
+(PROBE_KINDS or --kinds), each kind alone replicated. The planner gets:
 
 - memory, from one server start each of plain TP and all replicated: the
   reserve besides weights and KV (activations, CUDA graphs, non-torch) and the
@@ -48,6 +49,31 @@ logger = init_logger(__name__)
 REPLICATE_ALL = "*:0-1000000"
 REPLICATE_NONE = "none"
 
+# Block kinds the probe times one by one, per architecture (config.json
+# "architectures"); a model with one kind needs no entry, "rep" times it.
+PROBE_KINDS: dict[str, tuple[str, ...]] = {}
+
+
+def probe_kinds(serve_args: list[str]) -> tuple[str, ...]:
+    """The block kinds PROBE_KINDS declares for the served model's architecture."""
+    from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+    path = _arg(serve_args, "--model") or next(
+        a for a in serve_args if not a.startswith("-")
+    )
+    config = get_hf_file_to_dict("config.json", path, _arg(serve_args, "--revision"))
+    for arch in (config or {}).get("architectures") or ():
+        if arch in PROBE_KINDS:
+            return PROBE_KINDS[arch]
+    return ()
+
+
+def timing_variants(kinds: tuple[str, ...]) -> tuple[str, ...]:
+    """Timed variants: the five of every model, plus "rep:<kind>" per kind when
+    there are several."""
+    base = ("tp", "tp_noshardq", "tpdet", "tpdet_noshardq", "rep")
+    return base + tuple(f"rep:{k}" for k in kinds) if len(kinds) > 1 else base
+
 
 def default_result_path(serve_args: list[str]) -> str:
     """Per-configuration result path, so a restart with the same args reuses it."""
@@ -70,11 +96,14 @@ def config_fields(vllm_config) -> dict:
 
 def record_after_profile(worker, reserve_bytes: int) -> None:
     """In a probe server, write this rank's memory: the reserve besides weights
-    and KV, and the weights split into decoder layers and the rest."""
+    and KV, and the weights split into decoder layers and the rest; and the
+    blocks it built whole, per kind."""
     out = os.environ.get("VLLM_KNAPSACK_PROBE_OUT")
     if not out:
         return
     import torch.nn as nn
+
+    from vllm.model_executor.layers.tp_replication_planner import replicated_counts
 
     model = worker.get_model()
     layers = next(
@@ -94,6 +123,7 @@ def record_after_profile(worker, reserve_bytes: int) -> None:
                 reserve_bytes=int(reserve_bytes),
                 layer_bytes=layer_bytes,
                 other_weight_bytes=weights - sum(layer_bytes),
+                replicated=replicated_counts(),
             ),
             f,
         )
@@ -201,7 +231,8 @@ def without_shardq(serve_args: list[str]) -> list[str]:
 
 def layer_overrides(serve_args: list[str], layers: int) -> dict:
     """hf_overrides that cut the model to `layers` decoder layers, per-layer
-    config lists (e.g. GLM-5.3's indexer_types) included."""
+    config lists (e.g. GLM-5.3's indexer_types) and layer pattern strings
+    (e.g. Nemotron-H's hybrid_override_pattern) included."""
     from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
     path = _arg(serve_args, "--model") or next(
@@ -211,7 +242,10 @@ def layer_overrides(serve_args: list[str], layers: int) -> dict:
     n = (config or {}).get("num_hidden_layers")
     overrides: dict = {"num_hidden_layers": layers}
     for key, value in (config or {}).items():
-        if isinstance(value, list) and n and len(value) == n:
+        per_layer = isinstance(value, list) or (
+            isinstance(value, str) and key.endswith("pattern")
+        )
+        if per_layer and n and len(value) == n:
             overrides[key] = value[:layers]
     return overrides
 
@@ -220,8 +254,11 @@ def _variant_env(variant: str, layers: int, out: str = "") -> dict:
     return dict(
         os.environ,
         # Decoder layers only: the "auto" plan never replicates MTP layers.
+        # "rep:<kind>" replicates that kind alone.
         VLLM_KNAPSACK_PLAN=(
-            f"*:0-{layers - 1}" if variant == "rep" else REPLICATE_NONE
+            f"{variant.partition(':')[2] or '*'}:0-{layers - 1}"
+            if variant.startswith("rep")
+            else REPLICATE_NONE
         ),
         # "tpdet" is plain TP paying the canonical sparse top-k that any
         # replication turns on process-wide; "*_noshardq" runs without ShardQ,
@@ -344,7 +381,7 @@ def run_bench(
     Returns per-sample medians in seconds; None on a non-head node.
     """
     os.makedirs(workdir, exist_ok=True)
-    out = os.path.join(workdir, f"{variant}.bench.json")
+    out = os.path.join(workdir, f"{variant.replace(':', '_')}.bench.json")
     k, real_verify = spec_shape(serve_args)
     bs, ctx = a.decode_bs, a.ctx
     if real_verify and k:
@@ -391,6 +428,15 @@ def run_bench(
     return dict(step_s=per_sample_s("decode"), prefill_s=per_sample_s("prefill"))
 
 
+def replicated_per_kind(ranks: list[dict]) -> dict[str, int]:
+    """Per kind, the most blocks any rank built whole (absent in old records)."""
+    out: dict[str, int] = {}
+    for r in ranks:
+        for kind, n in (r.get("replicated") or {}).items():
+            out[kind] = max(out.get(kind, 0), n)
+    return out
+
+
 def _local_ranks(out: str) -> list[dict]:
     ranks = []
     for path in sorted(glob.glob(f"{out}.rank*.json")):
@@ -425,13 +471,23 @@ def main(argv: list[str] | None = None) -> str:
         help="probe server port; multi-node: required, the same on every node",
     )
     p.add_argument("--output", default=None, help="result JSON path")
+    p.add_argument(
+        "--kinds",
+        default=None,
+        help="comma-separated block kinds to time one by one (default PROBE_KINDS)",
+    )
     a = p.parse_args(argv[:split])
     a.headless |= "--headless" in serve_args
     if int(_arg(serve_args, "--nnodes", "1") or 1) > 1 and not a.port:
         raise SystemExit("multi-node probe: pass the same --port on every node")
     output = a.output or default_result_path(serve_args)
 
-    variants = ("tp", "tp_noshardq", "tpdet", "tpdet_noshardq", "rep")
+    kinds = (
+        tuple(k for k in a.kinds.split(",") if k)
+        if a.kinds is not None
+        else probe_kinds(serve_args)
+    )
+    variants = timing_variants(kinds)
     k, real_verify = spec_shape(serve_args)
     with tempfile.TemporaryDirectory() as workdir:
         # Memory: one server start each for plain TP and all replicated.
@@ -456,6 +512,7 @@ def main(argv: list[str] | None = None) -> str:
     result = dict(
         fields=fields,
         layers=a.layers,
+        kinds=list(kinds),
         decode_bs=a.decode_bs,
         ctx=a.ctx,
         starts=a.starts,
@@ -472,6 +529,9 @@ def main(argv: list[str] | None = None) -> str:
             for i in range(len(tp_ranks[0]["layer_bytes"]))
         ],
         other_weight_bytes=max(r["other_weight_bytes"] for r in tp_ranks),
+        # Blocks the all-replicated server built whole, per kind: gains are
+        # per block of them, not per decoder layer.
+        replicated=replicated_per_kind(mem["rep"]["ranks"]),
         # Every timed sample of every run; None on headless nodes.
         step_s={
             v: None if a.headless else [t for r in rs for t in r["step_s"]]

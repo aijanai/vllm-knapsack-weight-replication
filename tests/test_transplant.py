@@ -128,3 +128,25 @@ def test_after_import_hook(tmp_path, monkeypatch):
     sys.modules.pop("late_mod", None)
     _transplant._finder.after.pop("late_mod")
     assert isinstance(sys.modules.get("vllm"), types.ModuleType)
+
+
+def test_pick_takes_the_manifest_of_the_installed_base(tmp_path, monkeypatch):
+    (tmp_path / "picked_pkg").mkdir()
+    (tmp_path / "picked_pkg" / "__init__.py").write_text("")
+    src = "def f():\n    return 'installed'\n"
+    (tmp_path / "picked_pkg" / "mod.py").write_text(src)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    def manifest(base_hash):
+        m = types.ModuleType("m")
+        m.ENTRIES = [{"module": "picked_pkg.mod", "symbols": {"f": base_hash}}]
+        return m
+
+    other, installed = (
+        manifest("0" * 16),
+        manifest(_transplant.symbol_sources(src)["f"][1]),
+    )
+    assert _transplant.pick((other, installed), "TEST") is installed
+    assert _transplant.pick((installed, other), "TEST") is installed
+    assert _transplant.pick((other, manifest("1" * 16)), "TEST") is other
+    sys.modules.pop("picked_pkg", None)

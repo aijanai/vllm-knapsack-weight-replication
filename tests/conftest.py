@@ -6,37 +6,102 @@ so `vllm.triton_utils.tp_synced_autotune` and friends resolve to this package.""
 import pytest
 import torch
 
-from vllm_knapsack_weight_replication import _envs, autotune_patch, topk_patch
+from vllm_knapsack_weight_replication import (
+    _envs,
+    _served,
+    _transplant,
+    autotune_patch,
+    topk_patch,
+)
+from vllm_knapsack_weight_replication._patching import HookPointMissing
 from vllm_knapsack_weight_replication.models import (
     deepseek_v41,
     dsa,
     dsa_auto,
     dsv41_auto,
     glm5next,
+    glm5next_auto,
     minimax_m3,
     minimax_m3_auto,
     muse_spark,
     nemotron_h,
     qwen3_5,
     qwen4exp,
+    qwen35_auto,
 )
 
 _envs.register()
 autotune_patch.apply()
 topk_patch.apply()
-qwen3_5.apply()
-dsa.apply()
-dsa_auto.apply()
-deepseek_v41.apply()
-dsv41_auto.apply()
-minimax_m3.apply()
-minimax_m3_auto.apply()
-glm5next.apply()
-muse_spark.apply()
-# Qwen4Exp and Nemotron-H patch the same Platform helpers; Nemotron-H's tests
-# check them, so its version goes last.
-qwen4exp.apply()
-nemotron_h.apply()
+
+# Applied as the plan does (a misfit warns), so one vLLM can test every feature
+# that fits it; the tests of a feature that does not are skipped.
+_MODEL_PATCHES = {
+    "qwen3_5": qwen3_5,
+    "dsa": dsa,
+    "dsa_auto": dsa_auto,
+    "dsv41": deepseek_v41,
+    "dsv41_auto": dsv41_auto,
+    "minimax_m3": minimax_m3,
+    "minimax_m3_auto": minimax_m3_auto,
+    "glm5next": glm5next,
+    "glm5next_auto": glm5next_auto,
+    "qwen35_auto": qwen35_auto,
+    "muse_spark": muse_spark,
+    # Qwen4Exp and Nemotron-H patch the same Platform helpers; Nemotron-H's tests
+    # check them, so its version goes last.
+    "qwen4exp": qwen4exp,
+    "nemotron_h": nemotron_h,
+}
+UNFIT: dict[str, str] = {}
+for _feature, _module in _MODEL_PATCHES.items():
+    with _served.lenient((f"test:{_feature}",)):
+        try:
+            _module.apply()
+            _manifests = getattr(_module, "MANIFESTS", None)
+            _manifest = getattr(_module, "manifest", None)
+            if _manifests is not None:
+                _manifest = _transplant.pick(_manifests, _feature)
+            if _manifest is not None:
+                _transplant.check_manifest(_manifest, _feature, imported=True)
+        except HookPointMissing as err:
+            UNFIT[_feature] = str(err)
+
+# Test file -> the features it needs.
+_NEEDS = {
+    "test_glm5next_replicate_mixer.py": ("glm5next",),
+    "test_glm5next_auto.py": ("glm5next", "glm5next_auto"),
+    "test_dsa_replicate_routing.py": ("dsa",),
+    "test_dsv41_auto.py": ("dsv41", "dsv41_auto"),
+    "test_minimax_m3_replicate_attn.py": ("minimax_m3",),
+    "test_minimax_m3_auto.py": ("minimax_m3", "minimax_m3_auto"),
+    "test_qwen3_5_replicate_ffn.py": ("qwen3_5",),
+    "test_qwen35_auto.py": ("qwen3_5", "qwen35_auto"),
+    "test_muse_spark_replicate_attn.py": ("muse_spark",),
+    "test_nemotron_h_replicate_mixer.py": ("nemotron_h",),
+}
+
+
+# Single tests needing a feature their file does not.
+_TEST_NEEDS = {"test_cut_model_skips_layers_it_does_not_build": ("dsa_auto",)}
+
+
+def pytest_report_header(config):
+    fit = [f for f in _MODEL_PATCHES if f not in UNFIT]
+    return [f"knapsack features fitting this vLLM: {', '.join(fit)}"] + [
+        f"knapsack feature {f} does not fit: {e}" for f, e in UNFIT.items()
+    ]
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        needs = _NEEDS.get(item.path.name, ()) + _TEST_NEEDS.get(item.name, ())
+        callspec = getattr(item, "callspec", None)
+        if callspec is not None and "entry" in callspec.params:
+            needs = (callspec.id.split(":")[0],)
+        unfit = [f for f in needs if f in UNFIT]
+        if unfit:
+            item.add_marker(pytest.mark.skip(reason=f"{unfit[0]}: {UNFIT[unfit[0]]}"))
 
 
 @pytest.fixture

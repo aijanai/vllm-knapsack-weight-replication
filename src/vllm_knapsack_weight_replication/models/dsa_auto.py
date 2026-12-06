@@ -12,7 +12,7 @@ wrappers connect them to vLLM: the memory profile, the end of weight loading and
 import os
 from typing import Any
 
-from vllm_knapsack_weight_replication import _patching, _transplant
+from vllm_knapsack_weight_replication import _patching, _served, _transplant
 from vllm_knapsack_weight_replication.upstream.dsa_auto import manifest
 
 FLAG = "VLLM_KNAPSACK_PLAN"
@@ -104,6 +104,12 @@ def _wrap_serve(mod: Any) -> None:
 
 def apply() -> None:
     _transplant.apply_manifest(manifest, FLAG)
+    # Every planned model needs these, whatever happens to the DSA transplant.
+    with _served.strict():
+        _apply_wiring()
+
+
+def _apply_wiring() -> None:
     # On import, so the API server process does not load the worker for this.
     _transplant.after_import("vllm.v1.worker.gpu_worker", _wrap_worker)
     _transplant.after_import(
