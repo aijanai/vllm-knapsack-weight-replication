@@ -114,14 +114,16 @@ def test_plan_layers_the_planner_on_the_dsa_pull_request(fresh, monkeypatch):
     assert fresh == [
         "vllm_knapsack_weight_replication.autotune_patch",
         "vllm_knapsack_weight_replication.topk_patch",
+        "vllm_knapsack_weight_replication.models.qwen3_5",
         "vllm_knapsack_weight_replication.models.dsa",
         "vllm_knapsack_weight_replication.models.deepseek_v41",
         "vllm_knapsack_weight_replication.models.minimax_m3",
+        "vllm_knapsack_weight_replication.models.glm5next",
         "vllm_knapsack_weight_replication.models.dsa_auto",
         "vllm_knapsack_weight_replication.models.dsv41_auto",
         "vllm_knapsack_weight_replication.models.minimax_m3_auto",
-        "vllm_knapsack_weight_replication.models.glm5next",
         "vllm_knapsack_weight_replication.models.glm5next_auto",
+        "vllm_knapsack_weight_replication.models.qwen35_auto",
     ]
 
 

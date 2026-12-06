@@ -5,7 +5,8 @@
 `qwen3_5_replicate` is the PR's file, exposed as
 `vllm.model_executor.models.qwen3_5_replicate`. The PR's edits to the generic and
 the CUDA Qwen3.5 models become, in each model module:
-- the dense MLP class builds with disable_tp=True (whole MLP, no all-reduce);
+- the dense MLP class builds with disable_tp=True (whole MLP, no all-reduce), or
+  per layer under VLLM_KNAPSACK_PLAN (`qwen3_5_replicate.replicate_ffn`);
 - Qwen3_5Model.__init__ runs `setup_replicated_ffn` first (checks, synced autotune,
   deterministic Inductor);
 - the CUDA decoder layer marks its MLP output as complete (no fused all-reduce).
@@ -31,10 +32,20 @@ def _replicating(mlp_cls: type) -> type:
         _vllm_knapsack_mlp = True
 
         def __init__(self, *args, **kwargs):
-            if _envs.get(FLAG):
+            replicate = _envs.get(FLAG)
+            if _envs.get("VLLM_KNAPSACK_PLAN").strip():
+                from vllm.config import get_current_vllm_config
+                from vllm.model_executor.models.utils import extract_layer_index
+
+                # The plan decides this layer (see qwen3_5_replicate).
+                replicate = qwen3_5_replicate.replicate_ffn(
+                    extract_layer_index(kwargs["prefix"]), get_current_vllm_config()
+                )
+            if replicate:
                 # Whole MLP on every rank: its output is complete, no all-reduce.
                 kwargs["disable_tp"] = True
             super().__init__(*args, **kwargs)
+            self._vllm_knapsack_replicated = replicate
 
     ReplicatedMLP.__name__ = mlp_cls.__name__
     ReplicatedMLP.__qualname__ = mlp_cls.__qualname__
@@ -57,8 +68,10 @@ def _complete_mlp_output(original):
     @functools.wraps(original)
     def __init__(self, *args, **kwargs):
         original(self, *args, **kwargs)
-        if _envs.get(FLAG) and getattr(self.mlp, "_vllm_knapsack_mlp", False):
+        if getattr(self.mlp, "_vllm_knapsack_replicated", False):
+            # As in the PR, whose input norm is built after this flag.
             self.mlp_output_is_partial = False
+            self.input_layernorm.reduce_inputs = False
 
     return __init__
 
