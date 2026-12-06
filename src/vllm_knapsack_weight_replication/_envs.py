@@ -53,7 +53,7 @@ FLAGS: dict[str, Callable[[], Any]] = {
     # vllm-project/vllm#66872: Nemotron-H keeps every mixer (Mamba2, attention) whole.
     "VLLM_KNAPSACK_NEMOTRON_H_MIXER": _flag("VLLM_KNAPSACK_NEMOTRON_H_MIXER"),
     # Per-layer replication (online planner: DSA, DeepSeek-V4.1, GLM-5.x-Next
-    # MLA, dense Qwen3.5 MLP; MiniMax-M3 all or none): "auto" picks from the probe
+    # MLA, dense Qwen3.5 MLP, MiniMax-M3 attention): "auto" picks from the probe
     # and the memory budget; "kind:0-3,7;..." names the layers. Unset: the
     # switches apply.
     "VLLM_KNAPSACK_PLAN": lambda: os.getenv("VLLM_KNAPSACK_PLAN", ""),
