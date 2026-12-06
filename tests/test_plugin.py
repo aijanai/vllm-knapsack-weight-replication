@@ -117,9 +117,11 @@ def test_plan_layers_the_planner_on_the_dsa_pull_request(fresh, monkeypatch):
         "vllm_knapsack_weight_replication.models.dsa",
         "vllm_knapsack_weight_replication.models.deepseek_v41",
         "vllm_knapsack_weight_replication.models.minimax_m3",
+        "vllm_knapsack_weight_replication.models.nemotron_h",
         "vllm_knapsack_weight_replication.models.dsa_auto",
         "vllm_knapsack_weight_replication.models.dsv41_auto",
         "vllm_knapsack_weight_replication.models.minimax_m3_auto",
+        "vllm_knapsack_weight_replication.models.nemotronh_auto",
     ]
 
 

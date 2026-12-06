@@ -17,6 +17,7 @@ from vllm_knapsack_weight_replication.models import (
     minimax_m3_auto,
     muse_spark,
     nemotron_h,
+    nemotronh_auto,
     qwen3_5,
     qwen4exp,
 )
@@ -37,6 +38,8 @@ muse_spark.apply()
 # check them, so its version goes last.
 qwen4exp.apply()
 nemotron_h.apply()
+# Last, like the plugin: its planner modules replace dsa_auto's.
+nemotronh_auto.apply()
 
 
 @pytest.fixture

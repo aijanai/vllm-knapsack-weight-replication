@@ -17,10 +17,24 @@ from vllm_knapsack_weight_replication.upstream.dsa_auto import manifest as dsa_a
 from vllm_knapsack_weight_replication.upstream.dsv41 import manifest as dsv41
 from vllm_knapsack_weight_replication.upstream.dsv41_auto import manifest as dsv41_auto
 from vllm_knapsack_weight_replication.upstream.minimax_m3 import manifest as minimax_m3
+from vllm_knapsack_weight_replication.upstream.nemotronh_auto import (
+    manifest as nemotronh_auto,
+)
 
 MANIFESTS = {"dsa": dsa, "dsv41": dsv41, "minimax_m3": minimax_m3}
 # Applied after their PRs (conftest): their symbols win where both list one.
-LAYERED = {"dsa_auto": dsa_auto, "dsv41_auto": dsv41_auto}
+LAYERED = {
+    "dsa_auto": dsa_auto,
+    "dsv41_auto": dsv41_auto,
+    "nemotronh_auto": nemotronh_auto,
+}
+# A module several features serve comes from the last one applied.
+SERVED = {
+    e["module"]: e["file"]
+    for m in LAYERED.values()
+    for e in m.ENTRIES
+    if e.get("new_module")
+}
 
 
 def _overridden(feature: str, entry: dict) -> set[str]:
@@ -47,7 +61,7 @@ def test_symbols_are_the_pull_request_version(entry):
     """Every listed symbol now has the PR's source (conftest applied the patches)."""
     mod = importlib.import_module(entry["module"])
     if entry.get("new_module"):
-        assert mod.__file__.endswith(entry["file"])
+        assert mod.__file__.endswith(SERVED.get(entry["module"], entry["file"]))
         return
     pr = _transplant.symbol_sources((_transplant._PKG / entry["file"]).read_text())
     for name in entry["symbols"]:
@@ -58,6 +72,8 @@ def test_symbols_are_the_pull_request_version(entry):
         if not callable(value) or isinstance(value, type):
             continue
         fn = inspect.unwrap(getattr(value, "__func__", value))
+        if "old_init" in fn.__code__.co_freevars:  # support_torch_compile wrapper
+            fn = fn.__closure__[fn.__code__.co_freevars.index("old_init")].cell_contents
         assert fn.__code__.co_filename.endswith(entry["file"]), name
         assert fn.__code__.co_firstlineno >= pr[name][2], name
 
