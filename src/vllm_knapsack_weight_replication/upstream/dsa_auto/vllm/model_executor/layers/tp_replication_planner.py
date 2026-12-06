@@ -47,6 +47,55 @@ class Block:
     extra_bytes: int
     # All-reduce message dropped per decode step.
     ar_bytes: int
+    # KV bytes per token and recurrent-state bytes per sequence that replicating
+    # it adds per rank: (mult - 1) x the TP layer's (see HeadGroupSplit).
+    kv_bytes_per_token: int = 0
+    state_bytes: int = 0
+    # Hybrid KV grouping: the bucket its sub-layers join and how many layers the
+    # split adds there (g - 1 for g head groups); see KVGrouping.
+    kv_bucket: str = ""
+    kv_layers_added: int = 0
+
+
+@dataclass(frozen=True)
+class KVGrouping:
+    """vLLM's hybrid KV cache grouping, for plans that change layer counts.
+
+    `layers`: KV layers per bucket (layer type) in plain TP. A padding layer of a
+    bucket holds what one of its layers holds: `kv_bytes_per_token` x the planned
+    tokens plus `state_bytes` x max_num_seqs.
+    """
+
+    layers: dict[str, int]
+    kv_bytes_per_token: dict[str, int] = field(default_factory=dict)
+    state_bytes: dict[str, int] = field(default_factory=dict)
+
+
+def kv_group_padding_layers(layers: dict[str, int]) -> dict[str, int]:
+    """Padding layers per bucket, as vLLM's hybrid grouping adds them
+    (v1/core/kv_cache_planning.py, _get_kv_cache_groups_uniform_page_size)."""
+    counts = [n for n in layers.values() if n > 0]
+    if len(counts) < 2:
+        return {b: 0 for b in layers}
+    lo, hi = min(counts), max(counts)
+    size = hi if hi < lo * 1.5 else lo
+    return {b: (-n) % size if n > 0 else 0 for b, n in layers.items()}
+
+
+def kv_group_padding_bytes(
+    grouping: KVGrouping, cal: "Calibration", added: dict[str, int] | None = None
+) -> int:
+    """Bytes per rank the grouping's padding layers hold, with `added` layers
+    per bucket on top of the plain-TP counts."""
+    layers = {b: n + (added or {}).get(b, 0) for b, n in grouping.layers.items()}
+    return sum(
+        pad
+        * (
+            cal.kv_hold_tokens * grouping.kv_bytes_per_token.get(b, 0)
+            + cal.state_seqs * grouping.state_bytes.get(b, 0)
+        )
+        for b, pad in kv_group_padding_layers(layers).items()
+    )
 
 
 @dataclass
@@ -62,6 +111,16 @@ class Calibration:
     fixed_cost_s: float | None = None
     # Host-to-device copy bandwidth, measured when KV offload is on.
     h2d_bytes_per_s: float = 0.0
+    # Probe gain per block kind; kinds it did not time take `layer_gain_s`.
+    kind_gain_s: dict[str, float] = field(default_factory=dict)
+    # Decode steps per objective unit (1 per step; OSL / (1 + accepted) per request).
+    decode_steps: float | None = None
+    # KV tokens and sequences one probe decode step read: in the measured gains.
+    probe_kv_tokens: int = 0
+    probe_seqs: int = 0
+    # What replicated KV and state hold: KV tokens per rank, sequences with state.
+    kv_hold_tokens: int = 0
+    state_seqs: int = 0
 
 
 def merge_calibrations(cals: Iterable[Calibration]) -> Calibration:
@@ -72,6 +131,7 @@ def merge_calibrations(cals: Iterable[Calibration]) -> Calibration:
     weights = [c.tp_weight_bytes for c in cals if c.tp_weight_bytes is not None]
     fixed = [c.fixed_cost_s for c in cals if c.fixed_cost_s is not None]
     h2d = [c.h2d_bytes_per_s for c in cals if c.h2d_bytes_per_s > 0]
+    steps = [c.decode_steps for c in cals if c.decode_steps is not None]
     merged = Calibration(
         hbm_bytes_per_s=min(c.hbm_bytes_per_s for c in cals),
         h2d_bytes_per_s=min(h2d) if h2d else 0.0,
@@ -79,48 +139,80 @@ def merge_calibrations(cals: Iterable[Calibration]) -> Calibration:
         layer_gain_s=min(gains) if gains else None,
         tp_weight_bytes=max(weights) if weights else None,
         fixed_cost_s=max(fixed) if fixed else None,
+        decode_steps=max(steps) if steps else None,
+        probe_kv_tokens=max(c.probe_kv_tokens for c in cals),
+        probe_seqs=max(c.probe_seqs for c in cals),
+        kv_hold_tokens=max(c.kv_hold_tokens for c in cals),
+        state_seqs=max(c.state_seqs for c in cals),
     )
+    for kind in sorted(set().union(*(c.kind_gain_s for c in cals))):
+        merged.kind_gain_s[kind] = min(
+            c.kind_gain_s[kind] for c in cals if kind in c.kind_gain_s
+        )
     for size in sorted(set().union(*(c.ar_s for c in cals))):
         merged.ar_s[size] = max(c.ar_s.get(size, 0.0) for c in cals)
     return merged
 
 
+def decode_ctx_tokens() -> float:
+    """Mean context of a decoding request: ISL + OSL / 2, else
+    VLLM_KNAPSACK_SESSION_TOKENS, else 2048 (the probe's default context)."""
+    isl, osl = envs.VLLM_KNAPSACK_ISL, envs.VLLM_KNAPSACK_OSL
+    if isl or osl:
+        return isl + osl / 2
+    return float(envs.VLLM_KNAPSACK_SESSION_TOKENS or 2048)
+
+
+def extra_read_bytes(block: Block, cal: Calibration, measured: bool) -> float:
+    """Replicated KV and state bytes one decode step reads on top of plain TP.
+
+    A measured gain already paid the probe's reads (its bs x ctx, short), so only
+    the part beyond them is taken off; this assumes the read time is linear in
+    the bytes, as decode attention at these sizes is bandwidth-bound.
+    """
+    if not block.kv_bytes_per_token and not block.state_bytes:
+        return 0.0
+    bs = max(envs.VLLM_KNAPSACK_DECODE_BS, 1)
+    kv_tokens, seqs = bs * decode_ctx_tokens(), float(bs)
+    if measured:
+        kv_tokens = max(kv_tokens - cal.probe_kv_tokens, 0.0)
+        seqs = max(seqs - cal.probe_seqs, 0.0)
+    return kv_tokens * block.kv_bytes_per_token + seqs * block.state_bytes
+
+
 def block_gain_s(block: Block, cal: Calibration) -> float:
-    """Seconds saved per decode step by replicating `block`.
+    """Seconds saved per objective unit by replicating `block`.
 
-    Measured by the probe when it ran (one value for every layer), otherwise
-    modeled: all-reduce saved minus the extra weight bytes read.
+    Measured by the probe when it ran (per block kind, else one value for every
+    layer), otherwise modeled: all-reduce saved minus the extra weight bytes
+    read. Either way minus the extra KV and state reads (`extra_read_bytes`).
     """
-    if cal.layer_gain_s is not None:
-        return cal.layer_gain_s
-    return cal.ar_s[block.ar_bytes] - block.extra_bytes / cal.hbm_bytes_per_s
+    gain = cal.kind_gain_s.get(block.kind, cal.layer_gain_s)
+    measured = gain is not None
+    if gain is None:
+        gain = cal.ar_s[block.ar_bytes] - block.extra_bytes / cal.hbm_bytes_per_s
+    read = extra_read_bytes(block, cal, measured)
+    if read:
+        gain -= (cal.decode_steps or 1.0) * read / cal.hbm_bytes_per_s
+    return gain
 
 
-def solve(
-    blocks: list[Block],
-    cal: Calibration,
-    budget_bytes: int,
-    spill_bytes: int = 0,
-    spill_s_per_byte: float = 0.0,
-) -> tuple[frozenset[tuple[str, int]], float, int]:
-    """0/1 knapsack: blocks to replicate, seconds saved per step, bytes used.
-
-    Up to `spill_bytes` past the budget may be used at `spill_s_per_byte` each
-    (KV pushed to host RAM): the saving is net of it. Deterministic for equal
-    inputs (ranks solve on their own and must agree).
-    """
-    items = sorted(
-        (b for b in blocks if block_gain_s(b, cal) > 0),
-        key=lambda b: (b.kind, b.layer_idx),
+def block_bytes(block: Block, cal: Calibration) -> int:
+    """Memory per rank that replicating `block` takes: weights, the KV of the
+    planned tokens and the state of max_num_seqs sequences."""
+    return (
+        block.extra_bytes
+        + cal.kv_hold_tokens * block.kv_bytes_per_token
+        + cal.state_seqs * block.state_bytes
     )
-    budget_bytes = max(budget_bytes, 0)
-    total = budget_bytes + max(spill_bytes, 0)
-    if not items or total <= 0:
-        return frozenset(), 0.0, 0
+
+
+def _knapsack(items: list[Block], cal: Calibration, budget_bytes: int,
+              total: int, spill_s_per_byte: float) -> list[Block]:  # fmt: skip
     # Weights in units of `quantum` bytes, rounded up so the plan never overshoots.
     quantum = max(1 << 20, total // 4096)
     cap = total // quantum
-    weights = [math.ceil(b.extra_bytes / quantum) for b in items]
+    weights = [math.ceil(max(block_bytes(b, cal), 0) / quantum) for b in items]
     best = [0.0] * (cap + 1)
     took = [[False] * (cap + 1) for _ in items]
     for i, (b, w) in enumerate(zip(items, weights)):
@@ -141,7 +233,101 @@ def solve(
         if took[i][c]:
             chosen.append(items[i])
             c -= weights[i]
-    used = sum(b.extra_bytes for b in chosen)
+    return chosen
+
+
+def _padding_delta(chosen: Iterable[Block], cal: Calibration, grouping) -> int:
+    if grouping is None:
+        return 0
+    added: dict[str, int] = {}
+    for b in chosen:
+        if b.kv_bucket:
+            added[b.kv_bucket] = added.get(b.kv_bucket, 0) + b.kv_layers_added
+    if not added:
+        return 0
+    return kv_group_padding_bytes(grouping, cal, added) - kv_group_padding_bytes(
+        grouping, cal
+    )
+
+
+def _fit_grouping(
+    items: list[Block], chosen: list[Block], cal: Calibration, grouping: KVGrouping,
+    budget_bytes: int, total: int, spill_s_per_byte: float,
+) -> list[Block]:  # fmt: skip
+    """The best of the knapsack plan and its neighbours once the padding the
+    plan adds to the hybrid KV groups is charged as memory: per bucket, drop the
+    k least or add the k most useful blocks; also re-solve with the padding off
+    the capacity."""
+
+    def value(plan: list[Block]) -> float | None:
+        used = sum(block_bytes(b, cal) for b in plan)
+        used += _padding_delta(plan, cal, grouping)
+        if used > total:
+            return None
+        saved = sum(block_gain_s(b, cal) for b in plan)
+        return saved - max(0, used - budget_bytes) * spill_s_per_byte
+
+    def key(b: Block) -> tuple:
+        return (block_gain_s(b, cal), -b.layer_idx)
+
+    candidates = [chosen]
+    pad = _padding_delta(chosen, cal, grouping)
+    if pad > 0:
+        candidates.append(
+            _knapsack(items, cal, budget_bytes - pad, total - pad, spill_s_per_byte)
+        )
+    for plan in list(candidates):
+        ids = {(b.kind, b.layer_idx) for b in plan}
+        for bucket in sorted({b.kv_bucket for b in items if b.kv_bucket}):
+            ins = sorted((b for b in plan if b.kv_bucket == bucket), key=key)
+            outs = sorted(
+                (b for b in items
+                 if b.kv_bucket == bucket and (b.kind, b.layer_idx) not in ids),
+                key=key, reverse=True,
+            )  # fmt: skip
+            for k in range(1, len(ins) + 1):
+                drop = {(b.kind, b.layer_idx) for b in ins[:k]}
+                candidates.append(
+                    [b for b in plan if (b.kind, b.layer_idx) not in drop]
+                )
+            for k in range(1, len(outs) + 1):
+                candidates.append(plan + outs[:k])
+    scored = [(v, -i, p) for i, p in enumerate(candidates)
+              if (v := value(p)) is not None]  # fmt: skip
+    return max(scored, key=lambda t: (t[0], t[1]))[2] if scored else []
+
+
+def solve(
+    blocks: list[Block],
+    cal: Calibration,
+    budget_bytes: int,
+    spill_bytes: int = 0,
+    spill_s_per_byte: float = 0.0,
+    grouping: KVGrouping | None = None,
+) -> tuple[frozenset[tuple[str, int]], float, int]:
+    """0/1 knapsack: blocks to replicate, seconds saved per step, bytes used.
+
+    Up to `spill_bytes` past the budget may be used at `spill_s_per_byte` each
+    (KV pushed to host RAM): the saving is net of it. With `grouping`, the
+    padding layers the plan adds to vLLM's hybrid KV groups count as bytes used
+    (see `_fit_grouping`). Deterministic for equal inputs (ranks solve on their
+    own and must agree).
+    """
+    items = sorted(
+        (b for b in blocks if block_gain_s(b, cal) > 0),
+        key=lambda b: (b.kind, b.layer_idx),
+    )
+    budget_bytes = max(budget_bytes, 0)
+    total = budget_bytes + max(spill_bytes, 0)
+    if not items or total <= 0:
+        return frozenset(), 0.0, 0
+    chosen = _knapsack(items, cal, budget_bytes, total, spill_s_per_byte)
+    if grouping is not None and any(b.kv_bucket for b in items):
+        chosen = _fit_grouping(
+            items, chosen, cal, grouping, budget_bytes, total, spill_s_per_byte
+        )
+    used = sum(block_bytes(b, cal) for b in chosen)
+    used += _padding_delta(chosen, cal, grouping)
     saved = sum(block_gain_s(b, cal) for b in chosen)
     saved -= max(0, used - budget_bytes) * spill_s_per_byte
     return frozenset((b.kind, b.layer_idx) for b in chosen), saved, used
@@ -153,11 +339,12 @@ def solve_with_fixed_cost(
     budget_bytes: int,
     spill_bytes: int = 0,
     spill_s_per_byte: float = 0.0,
+    grouping: KVGrouping | None = None,
 ) -> tuple[frozenset[tuple[str, int]], float, int]:
     """`solve`, then replicate nothing unless the plan beats the fixed cost that
     replicating anything pays (`cal.fixed_cost_s`); the saving is net of it."""
     chosen, saved, used = solve(
-        blocks, cal, budget_bytes, spill_bytes, spill_s_per_byte
+        blocks, cal, budget_bytes, spill_bytes, spill_s_per_byte, grouping
     )
     fixed = cal.fixed_cost_s or 0.0
     if chosen and saved <= fixed:
@@ -212,7 +399,22 @@ def should_replicate(kind: str, layer_idx: int, legacy: bool) -> bool:
         return legacy
     if m != "auto" and not _plan:
         _plan.update(parse_spec(m) or {"none": set()})
-    return layer_idx in _plan.get(kind, ()) or layer_idx in _plan.get("*", ())
+    whole = layer_idx in _plan.get(kind, ()) or layer_idx in _plan.get("*", ())
+    if whole:
+        _replicated.add((kind, layer_idx))
+    return whole
+
+
+# Blocks this process built whole, as the model asked; the probe divides by them.
+_replicated: set[tuple[str, int]] = set()
+
+
+def replicated_counts() -> dict[str, int]:
+    """Blocks built whole in this process, per kind."""
+    counts: dict[str, int] = {}
+    for kind, _ in _replicated:
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
 
 
 # Memory besides weights and KV (activations, CUDA graphs, non-torch), measured on
@@ -467,12 +669,14 @@ def plan_blocks(
     vllm_config,
     kv_bytes_per_token: int,
     layer_kv_bytes_per_token: int = 0,
+    grouping: KVGrouping | None = None,
 ) -> None:
     """Under "auto", calibrate, agree across TP ranks and choose among `blocks`.
 
     `kv_bytes_per_token` (all layers of the rank) sizes the KV the budget must
     leave (see `memory_budget`); budget spent by earlier calls is taken off.
     `layer_kv_bytes_per_token`: one full target layer's, for MTP draft layers.
+    `grouping`: the hybrid KV grouping, for blocks whose split adds KV layers.
     """
     global _budget_used
     if mode() != "auto" or not blocks:
@@ -483,7 +687,7 @@ def plan_blocks(
         return
     start = time.perf_counter()
     cal = calibrate(sorted({b.ar_bytes for b in blocks}))
-    apply_probe(cal, vllm_config)
+    apply_probe(cal, vllm_config, blocks)
     cal = agree(cal)
     budget = (
         memory_budget(
@@ -495,10 +699,28 @@ def plan_blocks(
         )
         - _budget_used
     )
+    if grouping is not None or any(
+        b.kv_bytes_per_token or b.state_bytes for b in blocks
+    ):
+        set_held(cal, vllm_config)
     spill, spill_cost = kv_spill(cal)
     chosen, saved, used = solve_with_fixed_cost(
-        blocks, cal, budget, max(spill - _spilled(), 0), spill_cost
+        blocks, cal, budget, max(spill - _spilled(), 0), spill_cost, grouping
     )
+    picked = [b for b in blocks if (b.kind, b.layer_idx) in chosen]
+    held = sum(block_bytes(b, cal) - b.extra_bytes for b in picked)
+    # Padding layers are KV pages too: the profile sees them taken.
+    held += _padding_delta(picked, cal, grouping)
+    if held and "kv_bytes" in _assumed:
+        # Replicated KV and state are KV the profile will see on top of the sessions'.
+        _assumed["kv_bytes"] += held
+        logger.info(
+            "TP replication plan: %.2f GiB of the budget is replicated KV and state "
+            "(%d tokens, %d sequences).",
+            held / 2**30,
+            cal.kv_hold_tokens,
+            cal.state_seqs,
+        )
     spilled = max(0, used - max(budget, 0))
     if spilled:
         # The GPU now holds that much less KV: the profile check expects it.
@@ -537,7 +759,18 @@ def plan_blocks(
     )
 
 
-def apply_probe(cal: Calibration, vllm_config) -> None:
+def set_held(cal: Calibration, vllm_config) -> None:
+    """KV tokens and sequences replicated KV and state are sized for: the
+    VLLM_KNAPSACK_SESSIONS sessions (at least one) of the session tokens, and
+    max_num_seqs sequences."""
+    tokens = _assumed.get("tokens") or (
+        envs.VLLM_KNAPSACK_SESSION_TOKENS or vllm_config.model_config.max_model_len
+    )
+    cal.kv_hold_tokens = max(envs.VLLM_KNAPSACK_SESSIONS, 1) * tokens
+    cal.state_seqs = vllm_config.scheduler_config.max_num_seqs
+
+
+def apply_probe(cal: Calibration, vllm_config, blocks: Iterable[Block] = ()) -> None:
     """Fill `cal` from the startup probe's result, if one matches this setup."""
     from vllm.model_executor.layers import tp_replication_probe
 
@@ -558,7 +791,7 @@ def apply_probe(cal: Calibration, vllm_config) -> None:
         )
     step = result["step_s"]
     if step.get("tp") is not None and step.get("rep") is not None:
-        _apply_probe_gains(cal, result, vllm_config)
+        _apply_probe_gains(cal, result, vllm_config, blocks)
     logger.info(
         "TP replication probe: decode step %s s at bs %d, ctx %d; prefill chunk %s "
         "s; %d layers; activations, graphs and non-torch %.2f GiB.",
@@ -575,24 +808,46 @@ def apply_probe(cal: Calibration, vllm_config) -> None:
 _objective = "decode step"
 
 
-def _apply_probe_gains(cal: Calibration, result: dict, vllm_config) -> None:
+def _apply_probe_gains(
+    cal: Calibration, result: dict, vllm_config, blocks: Iterable[Block] = ()
+) -> None:
     """Per-layer gain and fixed cost from the probe, per request when
     VLLM_KNAPSACK_ISL/OSL say what a request is, else per decode step.
 
     A request = ceil(ISL / max_num_batched_tokens) prefill chunks + OSL decode
     steps. Replicating any layer turns the canonical sparse top-k on and ShardQ
     off: a fixed cost, "tpdet_noshardq" - "tp". Per-layer gain: that - "rep".
+    Per kind, from "rep:<kind>" (only that kind replicated). Gains are per
+    block: over the blocks the probe's "rep" server built whole (all, or that
+    kind's); results without those counts divide by the probe layers instead.
     """
     global _objective
     layers = result["layers"]
     already_canonical = envs.VLLM_DETERMINISTIC_SPARSE_TOPK or envs.VLLM_BATCH_INVARIANT
+    blocks = list(blocks)
+
+    counts: dict[str, int] = result.get("replicated") or {}
+
+    def kind_layers(kind: str) -> int:
+        if counts:
+            return counts.get(kind) or layers
+        n = sum(1 for b in blocks if b.kind == kind and b.layer_idx < layers)
+        return n or layers
+
+    kind_gains: dict[str, list[float]] = {}
 
     def phase(times: dict | None, what: str) -> tuple[float, float]:
         if not times or times.get("rep") is None:
             return 0.0, 0.0
         det, nsq = times.get("tpdet"), times.get("tpdet_noshardq")
         base = nsq or det or times["tp"]
-        gain = probe_layer_gain_s(base, times["rep"], layers)
+        gain = probe_layer_gain_s(base, times["rep"], sum(counts.values()) or layers)
+        for key, rep_times in times.items():
+            if key.startswith("rep:") and rep_times is not None:
+                kind = key[4:]
+                kind_gains.setdefault(kind, []).append(
+                    probe_layer_gain_s(base, rep_times, kind_layers(kind))
+                )
         if det and nsq and times.get("tp_noshardq"):
             # Plan "none" runs the better of ShardQ on and off: on a slow link
             # ShardQ can lose, and turning it off needs no replication.
@@ -620,7 +875,10 @@ def _apply_probe_gains(cal: Calibration, result: dict, vllm_config) -> None:
         return gain, fixed
 
     g_dec, c_dec = phase(result["step_s"], "decode step")
+    dec_kinds = {k: g[0] for k, g in kind_gains.items()}
+    kind_gains.clear()
     g_pf, c_pf = phase(result.get("prefill_s"), "prefill chunk")
+    pf_kinds = {k: g[0] for k, g in kind_gains.items()}
     isl, osl = envs.VLLM_KNAPSACK_ISL, envs.VLLM_KNAPSACK_OSL
     if isl or osl:
         mbt = result.get("mbt") or vllm_config.scheduler_config.max_num_batched_tokens
@@ -640,6 +898,17 @@ def _apply_probe_gains(cal: Calibration, result: dict, vllm_config) -> None:
         _objective = "decode step (no VLLM_KNAPSACK_ISL/OSL)"
     cal.layer_gain_s = chunks * g_pf + steps * g_dec
     cal.fixed_cost_s = chunks * c_pf + steps * c_dec
+    cal.kind_gain_s = {
+        k: chunks * pf_kinds.get(k, 0.0) + steps * dec_kinds.get(k, 0.0)
+        for k in sorted(set(dec_kinds) | set(pf_kinds))
+    }
+    cal.decode_steps = steps
+    cal.probe_seqs = result.get("decode_bs", 0)
+    cal.probe_kv_tokens = cal.probe_seqs * result.get("ctx", 0)
+    for k, g in cal.kind_gain_s.items():
+        logger.info(
+            "TP replication probe: %s %.1f us per layer and %s.", k, g * 1e6, _objective
+        )
     logger.info(
         "TP replication probe: per layer %.1f us/decode step, %.1f us/prefill "
         "chunk; fixed %.1f us/decode step, %.1f us/prefill chunk.",
