@@ -4,8 +4,8 @@
 
 Rank 1 must build every Mamba2 / attention mixer whole (all heads, no
 all-reduce) and size its Mamba state and attention KV cache for all heads.
-Under VLLM_KNAPSACK_PLAN, planned attention layers keep whole weights and
-TP-rank KV sub-layers (head groups); Mamba2 keeps the switch.
+Under VLLM_KNAPSACK_PLAN, planned attention and Mamba2 layers keep whole
+weights and TP-rank KV/state sub-layers (head groups).
 """
 
 from types import SimpleNamespace
@@ -285,23 +285,37 @@ def test_head_groups_match_one_all_heads_call(monkeypatch, fake_tp_rank1, fresh_
     torch.testing.assert_close(split(x), whole(x))
 
 
-def test_plan_leaves_mtp_attention_and_mamba_alone(
+def test_plan_leaves_mtp_alone_and_the_switch_means_all(
     monkeypatch, fake_tp_rank1, fresh_plan
 ):
     config = _tiny_config()
+    attn, mamba = nemotron_h.ATTN_KIND, nemotron_h.MAMBA_KIND
     monkeypatch.setenv(PLAN, "*:0-1000000")
     monkeypatch.setenv(ENV, "0")
     # MTP layers sit past num_hidden_layers: never split.
     mtp = _attn_layer(config.num_hidden_layers, config, "mtp.layers.0")
     assert mtp.head_groups is None and mtp.attn.num_kv_heads == 1
-    # Mamba2 follows the switch, with or without a plan.
-    assert not _mamba_layer(monkeypatch, False, "m0").mixer.replicate
-    assert _mamba_layer(monkeypatch, True, "m1").mixer.replicate
-    assert nemotron_h.replicate_mixer(nemotron_h.ATTN_KIND, 0, config)
-    monkeypatch.setenv(PLAN, "none")
-    nemotron_h.tp_replication_planner._plan.clear()  # parsed once per process
-    assert not nemotron_h.replicate_mixer(nemotron_h.ATTN_KIND, 0, config)
-    assert nemotron_h.replicate_mixer(nemotron_h.MAMBA_KIND, 0, config)
+    assert not nemotron_h.replicate_mixer(mamba, config.num_hidden_layers, config)
+    # Under a plan Mamba2 follows it, split into TP-rank head groups.
+    assert _mamba_layer(monkeypatch, False, "m0").mixer.head_groups == TP_SIZE
+
+    def reset(plan: str):
+        monkeypatch.setenv(PLAN, plan)
+        nemotron_h.tp_replication_planner._plan.clear()  # parsed once per process
+
+    # The switch under a plan: every (non-MTP) layer of both kinds, split.
+    reset("nemotronh_attn:5")
+    monkeypatch.setenv(ENV, "1")
+    assert all(nemotron_h.replicate_mixer(k, 0, config) for k in (attn, mamba))
+    assert not nemotron_h.replicate_mixer(attn, config.num_hidden_layers, config)
+    assert _mamba_layer(monkeypatch, True, "m1").mixer.head_groups == TP_SIZE
+    # "none" replicates nothing, the switch included.
+    reset("none")
+    assert not any(nemotron_h.replicate_mixer(k, 0, config) for k in (attn, mamba))
+    # Unset plan: the switch's own path (one full state, no groups).
+    reset("")
+    mixer = _mamba_layer(monkeypatch, True, "m2").mixer
+    assert mixer.replicate and mixer.head_groups == 0
 
 
 def test_platform_kv_heads_under_a_plan(monkeypatch):
@@ -372,7 +386,7 @@ def test_plan_offers_attention_blocks_with_kv_and_grouping(
         seen = _plan_inputs(monkeypatch, "M*MM*M", mtp=True)
     finally:
         torch.set_default_dtype(torch.float32)
-    blocks = seen["blocks"]
+    blocks = [b for b in seen["blocks"] if b.kind == "nemotronh_attn"]
     assert [(b.kind, b.layer_idx) for b in blocks] == [
         ("nemotronh_attn", 1),
         ("nemotronh_attn", 4),
@@ -405,6 +419,9 @@ def test_plan_offers_attention_blocks_with_kv_and_grouping(
     assert seen["kv"] == 2 * layer_kv + -(-4 * state // 100)
 
 
-def test_plan_skips_without_attention_or_tp(monkeypatch, fake_tp_rank1, fresh_plan):
-    assert _plan_inputs(monkeypatch, "MMMM") == {}
+def test_plan_skips_without_tp(monkeypatch, fake_tp_rank1, fresh_plan):
     assert _plan_inputs(monkeypatch, "M*M", tp=1) == {}
+    assert _plan_inputs(monkeypatch, "--") == {}
+    # Mamba2 alone is still offered.
+    blocks = _plan_inputs(monkeypatch, "MMMM")["blocks"]
+    assert {b.kind for b in blocks} == {"nemotronh_mamba"}

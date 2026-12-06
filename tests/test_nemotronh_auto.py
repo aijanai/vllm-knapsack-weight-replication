@@ -48,3 +48,14 @@ def test_model_init_keeps_the_compile_wrapper():
     assert "old_init" in init.__code__.co_freevars
     inner = init.__closure__[init.__code__.co_freevars.index("old_init")]
     assert "nemotronh_auto" in inner.cell_contents.__code__.co_filename
+
+
+def test_mamba_head_groups_are_served():
+    import inspect
+
+    from vllm.model_executor.layers.mamba import mamba_mixer2, mamba_mixer2_groups
+
+    assert "nemotronh_auto" in mamba_mixer2_groups.__file__
+    params = inspect.signature(mamba_mixer2.MambaMixer2.__init__).parameters
+    assert "head_groups" in params
+    assert nemotron_h.MAMBA_KIND == "nemotronh_mamba"
