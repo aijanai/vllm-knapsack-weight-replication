@@ -24,6 +24,7 @@ from vllm_knapsack_weight_replication.models import (
     minimax_m3_auto,
     muse_spark,
     nemotron_h,
+    nemotronh_auto,
     qwen3_5,
     qwen4exp,
     qwen35_auto,
@@ -51,6 +52,7 @@ _MODEL_PATCHES = {
     # check them, so its version goes last.
     "qwen4exp": qwen4exp,
     "nemotron_h": nemotron_h,
+    "nemotronh_auto": nemotronh_auto,
 }
 UNFIT: dict[str, str] = {}
 for _feature, _module in _MODEL_PATCHES.items():
@@ -78,6 +80,8 @@ _NEEDS = {
     "test_qwen35_auto.py": ("qwen3_5", "qwen35_auto"),
     "test_muse_spark_replicate_attn.py": ("muse_spark",),
     "test_nemotron_h_replicate_mixer.py": ("nemotron_h",),
+    "test_nemotronh_auto.py": ("nemotron_h", "nemotronh_auto"),
+    "test_nemotron_h_head_groups_gpu.py": ("nemotron_h", "nemotronh_auto"),
 }
 
 

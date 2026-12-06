@@ -665,6 +665,22 @@ def test_solve_avoids_padded_kv_groups():
     assert saved == pytest.approx(17 * 10e-6)
 
 
+def test_solve_when_the_padding_exceeds_the_capacity():
+    # Nemotron-H-like: few attention layers set the group size, so each one
+    # replicated pads the large Mamba2 bucket; padding past the whole capacity
+    # must leave the plan to the neighbours, not fail the re-solve.
+    grouping = P.KVGrouping({"attn": 8, "mamba": 40}, state_bytes={"mamba": GiB})
+    cal = _cal()
+    cal.layer_gain_s, cal.state_seqs = 10e-6, 1
+    blocks = [
+        P.Block("attn", i, 1 << 20, 14336, kv_bucket="attn", kv_layers_added=1)
+        for i in range(8)
+    ]
+    # r = 2 (groups of 10) pads nothing; r = 8 would pad 8 GiB of Mamba2.
+    chosen, _, used = P.solve(blocks, cal, 2 * GiB, grouping=grouping)
+    assert len(chosen) == 2 and used == 2 << 20
+
+
 def test_head_group_split_shapes():
     from vllm.model_executor.layers.tp_replication import HeadGroupSplit
 

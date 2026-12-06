@@ -96,6 +96,11 @@ _FEATURES = (
         "vllm.model_executor.layers.tp_replication_planner",
         "models.qwen35_auto",
     ),
+    (
+        "VLLM_KNAPSACK_PLAN",
+        "vllm.model_executor.layers.tp_replication_planner",
+        "models.nemotronh_auto",
+    ),
 )
 
 # Patches that carry another one's changes in full and replace it.
@@ -111,8 +116,8 @@ _NEEDS = {
     "VLLM_KNAPSACK_QWEN4EXP_MIXER": ("autotune_patch", "topk_patch"),
     "VLLM_KNAPSACK_MUSE_SPARK_ATTN": ("autotune_patch",),
     "VLLM_KNAPSACK_NEMOTRON_H_MIXER": ("autotune_patch",),
-    # Its model code extends the DSA, DeepSeek-V4.1, GLM-5.x-Next and Qwen3.5
-    # PRs' (minimax_m3_auto carries the MiniMax-M3 PR itself).
+    # Its model code extends the DSA, DeepSeek-V4.1, GLM-5.x-Next, Qwen3.5 and
+    # Nemotron-H PRs' (minimax_m3_auto carries the MiniMax-M3 PR itself).
     "VLLM_KNAPSACK_PLAN": (
         "autotune_patch",
         "topk_patch",
@@ -120,6 +125,7 @@ _NEEDS = {
         "models.dsa",
         "models.deepseek_v41",
         "models.glm5next",
+        "models.nemotron_h",
     ),
 }
 
@@ -127,6 +133,7 @@ _NEEDS = {
 # Model patches the plan installs for every model: (their model packages, the
 # switch naming that model). See `_served`: fatal only when serving that model.
 _QWEN3_5 = ("vllm.models.qwen3_5", "vllm.model_executor.models.qwen3_5")
+_NEMOTRON_H = ("vllm.model_executor.models.nemotron_h",)
 _MODELS = {
     "models.qwen3_5": (_QWEN3_5, "VLLM_KNAPSACK_QWEN3_5_FFN"),
     "models.qwen35_auto": (_QWEN3_5, "VLLM_KNAPSACK_QWEN3_5_FFN"),
@@ -144,6 +151,8 @@ _MODELS = {
         ("vllm.models.glm5next",),
         "VLLM_KNAPSACK_GLM5NEXT_MIXER",
     ),
+    "models.nemotron_h": (_NEMOTRON_H, "VLLM_KNAPSACK_NEMOTRON_H_MIXER"),
+    "models.nemotronh_auto": (_NEMOTRON_H, "VLLM_KNAPSACK_NEMOTRON_H_MIXER"),
 }
 
 

@@ -20,6 +20,9 @@ from vllm_knapsack_weight_replication.upstream.minimax_m3 import manifest as min
 from vllm_knapsack_weight_replication.upstream.minimax_m3_auto import (
     manifest as minimax_m3_auto,
 )
+from vllm_knapsack_weight_replication.upstream.nemotronh_auto import (
+    manifest as nemotronh_auto,
+)
 
 # minimax_m3 is replaced by minimax_m3_auto in the test process (see conftest).
 MANIFESTS = {"dsa": dsa, "dsv41": dsv41}
@@ -29,6 +32,7 @@ LAYERED = {
     "dsa_auto": dsa_auto,
     "dsv41_auto": dsv41_auto,
     "minimax_m3_auto": minimax_m3_auto,
+    "nemotronh_auto": nemotronh_auto,
 }
 ORDER = [*MANIFESTS, *LAYERED]
 
@@ -73,6 +77,8 @@ def test_symbols_are_the_pull_request_version(entry):
         if not callable(value) or isinstance(value, type):
             continue
         fn = inspect.unwrap(getattr(value, "__func__", value))
+        if "old_init" in fn.__code__.co_freevars:  # support_torch_compile wrapper
+            fn = fn.__closure__[fn.__code__.co_freevars.index("old_init")].cell_contents
         assert fn.__code__.co_filename.endswith(entry["file"]), name
         assert fn.__code__.co_firstlineno >= pr[name][2], name
 
