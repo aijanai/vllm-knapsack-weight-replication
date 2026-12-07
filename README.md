@@ -116,11 +116,11 @@ vllm serve <model> --tensor-parallel-size 2   # unchanged command
 
 ## Compatibility
 
-Tested against vLLM main at 85a084c38c (2026-11-25), the base of the pull requests. Newer vLLM builds work while the hook points stay and, for the model pull requests, while the patched symbols keep their source; the error above names the one that moved.
+Supported bases: vLLM release candidate 0.35.0rc2, and vLLM main at 94e09ea83c and at 85a084c38c (2026-11-25, the base of the pull requests). 0.35.0rc2 is a release candidate: the plugin is tested on 0.35.0rc2 and has to be re-verified on 0.35.0 final when it ships. The releases 0.33 and 0.34 are not supported (see below). Newer vLLM builds work while the hook points stay and, for the model pull requests, while the patched symbols keep their source; the error above names the one that moved.
 
-GLM-5.x-Next (`glm5next`, `glm5next_auto`) also carries the pull request rebased onto 94e09ea83c (the vllm/vllm-openai:nightly-94e09ea83c… image): each base has its own copy and manifest (`upstream/glm5next/` for 94e09ea83c, `upstream/glm5next_85a/` for 85a084c38c), and the plugin uses the one whose base hashes the installed vLLM matches. DSA (`dsa`, `dsa_auto`) does the same (`upstream/dsa/` and `upstream/dsa_auto/` for 94e09ea83c, `upstream/dsa_85a/` and `upstream/dsa_auto_85a/` for 85a084c38c). On 94e09ea83c, vLLM's residual sequence parallelism (vllm-project/vllm#68074) is kept off whenever a DSA layer is replicated, by the switch or the plan: the replicated layer's input is whole on every rank.
+GLM-5.x-Next (`glm5next`, `glm5next_auto`) also carries the pull request rebased onto 94e09ea83c (the vllm/vllm-openai:nightly-94e09ea83c… image): each base has its own copy and manifest (`upstream/glm5next/` for 94e09ea83c, `upstream/glm5next_85a/` for 85a084c38c), and the plugin uses the one whose base hashes the installed vLLM matches. DSA (`dsa`, `dsa_auto`) does the same (`upstream/dsa/` and `upstream/dsa_auto/` for 94e09ea83c, `upstream/dsa_85a/` and `upstream/dsa_auto_85a/` for 85a084c38c). On 0.35.0rc2, DSA, GLM-5.x-Next and Qwen4Exp carry the pull requests ported onto v0.35.0rc2 (`upstream/dsa_035/`, `upstream/glm5next_035/`, `upstream/qwen4exp_035/`); `dsa_auto` and `glm5next_auto` use their 94e09ea83c copies, whose symbols did not change. On 0.35.0rc2, vLLM's sequence-sharded ShardQ (vllm-project/vllm#66041) stays off for replicated DSA layers, which run their whole query projection on every rank. On 94e09ea83c, vLLM's residual sequence parallelism (vllm-project/vllm#68074) is kept off whenever a DSA layer is replicated, by the switch or the plan: the replicated layer's input is whole on every rank.
 
-Features that fit each base (as the test suite reports them): on 94e09ea83c every feature except Qwen4Exp (`QwenGatedDeltaNetAttention.__init__` moved); on 85a084c38c every feature. The test suite skips the tests of a feature that does not fit the vLLM it runs against.
+Features that fit each base (as the test suite reports them): on 0.35.0rc2 every feature; on 94e09ea83c every feature except Qwen4Exp (`QwenGatedDeltaNetAttention.__init__` moved); on 85a084c38c every feature. The test suite skips the tests of a feature that does not fit the vLLM it runs against.
 
 ### Where it has run
 
@@ -138,8 +138,8 @@ Runs where the server started and served with the plugin installed, in plain TP 
 
 Not supported:
 - GLM-5.3-Flash on sm_89 (L40S, RTX 4090): vLLM itself has no sparse-MLA attention backend there, so it fails in plain TP too.
-- vLLM releases 0.33.0 and 0.34.0: the plugin stops at startup with `HookPointMissing` (`SparseIndexerTopk.forward_prefill`), before loading anything.
-- vLLM 0.35.0rc2 (test suite only): every feature fits except DSA and GLM-5.x-Next, whose model code moved.
+- vLLM releases 0.33.0 and 0.34.0: the plugin stops at startup with `HookPointMissing` (`SparseIndexerTopk.forward_prefill`), before loading anything. They will not be supported.
+- vLLM 0.35.0rc2 has been checked with the test suite only, not yet served end to end; 0.35.0 final has not been tested.
 
 Two traps of vLLM main 94e09ea83c in multi-node serving, with or without the plugin:
 - Automatic NUMA binding crashes the headless node (`Executable was changed during NUMA binding context`): pass `--no-numa-bind`.
@@ -154,7 +154,7 @@ pip install -e '.[test]'
 pytest tests
 ```
 
-The suite runs on CPU, plus a few tests that need a CUDA GPU and skip without one; on an RTX 4090 against 85a084c38c: 325 passed, 3 skipped. Without the patches, the top-k tests fail (negative control). End-to-end runs of the plugin are listed under [Where it has run](#where-it-has-run).
+The suite runs on CPU, plus a few tests that need a CUDA GPU and skip without one; on an RTX 4090 against 85a084c38c: 325 passed, 3 skipped; against 0.35.0rc2: 327 passed, 2 skipped. Without the patches, the top-k tests fail (negative control). End-to-end runs of the plugin are listed under [Where it has run](#where-it-has-run).
 
 ## License
 

@@ -5,15 +5,19 @@
 DSA models (DeepSeek-V3.2, GLM-5.x) keep every sparse-MLA layer whole on each TP
 rank; MoE/MLP stay tensor-parallel.
 
-The PR edits constructors and forward passes inside the model files, so its
-version of each changed symbol is transplanted in memory when vLLM imports the
-module (see `_transplant`); the list is in `upstream/dsa/manifest.py` (vLLM
-94e09ea83c, where a replicated layer also keeps residual sequence parallelism
-off) and `upstream/dsa_85a/manifest.py` (85a084c38c).
+The PR edits constructors and forward passes inside the model files, so its version of
+each changed symbol is transplanted in memory when vLLM imports the module (see
+`_transplant`); the list is in `upstream/dsa_035/manifest.py` (vLLM v0.35.0rc2, where
+upstream's sequence-sharded ShardQ stays off for replicated layers),
+`upstream/dsa/manifest.py` (vLLM 94e09ea83c, where a replicated layer also keeps
+residual sequence parallelism off) and `upstream/dsa_85a/manifest.py` (85a084c38c).
 """
 
 from vllm_knapsack_weight_replication import _transplant
 from vllm_knapsack_weight_replication.upstream.dsa import manifest
+from vllm_knapsack_weight_replication.upstream.dsa_035 import (
+    manifest as manifest_035,
+)
 from vllm_knapsack_weight_replication.upstream.dsa_85a import (
     manifest as manifest_85a,
 )
@@ -21,7 +25,7 @@ from vllm_knapsack_weight_replication.upstream.dsa_85a import (
 FLAG = "VLLM_KNAPSACK_DSA_ATTN"
 
 # The pull request rebased onto each supported vLLM base, newest first.
-MANIFESTS = (manifest, manifest_85a)
+MANIFESTS = (manifest_035, manifest, manifest_85a)
 
 
 def apply() -> None:

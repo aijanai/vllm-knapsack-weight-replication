@@ -5,15 +5,19 @@
 GLM-5.x-Next keeps its mixers (MLA, KDA or both) whole on each TP rank; MoE/MLP
 stay tensor-parallel.
 
-The PR edits constructors and forward passes inside the model files, so its
-version of each changed symbol is transplanted in memory when vLLM imports the
-module (see `_transplant`); the list is in `upstream/glm5next/manifest.py` (vLLM
-94e09ea83c) and `upstream/glm5next_85a/manifest.py` (85a084c38c): the one whose
-base the installed vLLM matches is used.
+The PR edits constructors and forward passes inside the model files, so its version of
+each changed symbol is transplanted in memory when vLLM imports the module (see
+`_transplant`); the list is in `upstream/glm5next_035/manifest.py` (vLLM v0.35.0rc2),
+`upstream/glm5next/manifest.py` (vLLM 94e09ea83c) and
+`upstream/glm5next_85a/manifest.py` (85a084c38c): the one whose base the installed vLLM
+matches is used.
 """
 
 from vllm_knapsack_weight_replication import _transplant
 from vllm_knapsack_weight_replication.upstream.glm5next import manifest
+from vllm_knapsack_weight_replication.upstream.glm5next_035 import (
+    manifest as manifest_035,
+)
 from vllm_knapsack_weight_replication.upstream.glm5next_85a import (
     manifest as manifest_85a,
 )
@@ -21,7 +25,7 @@ from vllm_knapsack_weight_replication.upstream.glm5next_85a import (
 FLAG = "VLLM_KNAPSACK_GLM5NEXT_MIXER"
 
 # The PR rebased onto each supported vLLM base, newest first.
-MANIFESTS = (manifest, manifest_85a)
+MANIFESTS = (manifest_035, manifest, manifest_85a)
 
 
 def apply() -> None:
