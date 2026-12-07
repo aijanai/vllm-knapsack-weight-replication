@@ -122,6 +122,29 @@ GLM-5.x-Next (`glm5next`, `glm5next_auto`) also carries the pull request rebased
 
 Features that fit each base (as the test suite reports them): on 94e09ea83c every feature except Qwen4Exp (`QwenGatedDeltaNetAttention.__init__` moved); on 85a084c38c every feature. The test suite skips the tests of a feature that does not fit the vLLM it runs against.
 
+### Where it has run
+
+Runs where the server started and served with the plugin installed, in plain TP and with replication on (every listed layer, `VLLM_KNAPSACK_PLAN=auto`, or both). With replication on, greedy outputs drift from plain TP about as much as two plain TP starts drift from each other, and the text stays sound. A row lists only the models run on that hardware; other combinations have not been tried.
+
+| GPU | Interconnect | vLLM | CUDA (image / driver) | Models |
+|---|---|---|---|---|
+| H100 SXM (sm_90) | NVLink, TP4 | main 94e09ea83c | 13.2.1 / 13.5 | Qwen3.8-27B NVFP4 (`qwen35_ffn`), GLM-5.3-Flash NVFP4 (`glm5next_mla`) |
+| H100 SXM, 2 nodes | NDR InfiniBand 400G, TP8 = 4+4 | main 94e09ea83c | 13.2.1 / 13.5 | GLM-5.3-Flash NVFP4 |
+| GH200 | NDR InfiniBand 400G, TP4 = 2+2 (NVLink P2P off) | main 94e09ea83c | 13.2.1 / 13.2 | GLM-5.3-Flash NVFP4 |
+| L40S (sm_89) | PCIe, TP4 | main 94e09ea83c | 13.2.1 | Qwen3.8-27B NVFP4 |
+| RTX PRO 6000 Blackwell Server (sm_120) | ConnectX-8 400G RoCE, TP4/TP8 | main 94e09ea83c | 13.2.1 / 13.5 | MiniMax-M3.1-Flash (`minimax_attn`) |
+| DGX Station GB300 (sm_103), 2 nodes | ConnectX-8 back to back, TP2 = 1+1 | main 85a084c38c (wheel) | 13.2.1 / 13.3 | GLM-5.3 NVFP4 (`dsa_attn`), GLM-5.3-Flash NVFP4 (`VLLM_KNAPSACK_GLM5NEXT_MIXER`) |
+| RTX 4090 (sm_89) | single GPU | main 85a084c38c | 13.0 | test suite and GPU tests |
+
+Not supported:
+- GLM-5.3-Flash on sm_89 (L40S, RTX 4090): vLLM itself has no sparse-MLA attention backend there, so it fails in plain TP too.
+- vLLM releases 0.33.0 and 0.34.0: the plugin stops at startup with `HookPointMissing` (`SparseIndexerTopk.forward_prefill`), before loading anything.
+- vLLM 0.35.0rc2 (test suite only): every feature fits except DSA and GLM-5.x-Next, whose model code moved.
+
+Two traps of vLLM main 94e09ea83c in multi-node serving, with or without the plugin:
+- Automatic NUMA binding crashes the headless node (`Executable was changed during NUMA binding context`): pass `--no-numa-bind`.
+- vLLM counts the ranks per node from the visible GPUs. When a node runs fewer ranks than it has GPUs, expose only those GPUs (e.g. Slurm `--gres=gpu:4`), or the head node fails with `assert remote_message_queue is not None`.
+
 ## Tests
 
 The pull requests' own tests run unchanged against an upstream vLLM with the plugin applied, plus the plugin's own tests:
@@ -131,7 +154,7 @@ pip install -e '.[test]'
 pytest tests
 ```
 
-Validated so far: the tests above on an RTX 4090 (86 passed; 2 skipped, which need SM90+), including the DSA and MiniMax-M3 pull requests' own tests and the transplant checks, and a serve smoke test with Qwen3.5-0.8B. Without the patches, the top-k tests fail (negative control). Measurements of the method on multi-node setups are in the RFC; end-to-end runs of the plugin itself on them are in progress.
+The suite runs on CPU, plus a few tests that need a CUDA GPU and skip without one; on an RTX 4090 against 85a084c38c: 325 passed, 3 skipped. Without the patches, the top-k tests fail (negative control). End-to-end runs of the plugin are listed under [Where it has run](#where-it-has-run).
 
 ## License
 
