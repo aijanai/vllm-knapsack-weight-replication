@@ -1136,8 +1136,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             config.num_hidden_layers, build_layer, prefix=f"{prefix}.layers"
         )
         stage = self.layers[self.start_layer : self.end_layer]
-        if any(layer.replicate_mixer for layer in stage):
-            log_tp_replication("DeepSeek-V4.1 attention mixer", stage, ("attn",))
+        # Only the replicated layers: plain TP keeps some attention linears whole too.
+        replicated = [layer for layer in stage if layer.replicate_mixer]
+        if replicated:
+            log_tp_replication("DeepSeek-V4.1 attention mixer", replicated, ("attn",))
         if self.pipeline_relay is not None:
             self.pipeline_relay.configure(
                 self.layers[self.start_layer].attn, vllm_config

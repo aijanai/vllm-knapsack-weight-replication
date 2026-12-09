@@ -121,6 +121,23 @@ def workspace_init():
     reset_workspace_manager()
 
 
+_WORKLOAD_ENVS = (
+    "VLLM_KNAPSACK_SESSIONS", "VLLM_KNAPSACK_SESSION_TOKENS", "VLLM_KNAPSACK_DECODE_BS",
+    "VLLM_KNAPSACK_ISL", "VLLM_KNAPSACK_OSL", "VLLM_KNAPSACK_SPEC_ACCEPT",
+    "VLLM_KNAPSACK_BUDGET_GIB", "VLLM_KNAPSACK_KV_OFFLOAD_GIB",
+    "VLLM_KNAPSACK_PROBE", "VLLM_KNAPSACK_PROBE_RESULT",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_workload_envs(monkeypatch):
+    """The planner tests assume the defaults: a shell that exports the workload
+    inputs (as a benchmark job does) would change their expected numbers."""
+    for name in _WORKLOAD_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    yield
+
+
 @pytest.fixture(autouse=True)
 def _unshadow_envs():
     """monkeypatch.setattr(envs, NAME, ...) leaves a real attribute on teardown
