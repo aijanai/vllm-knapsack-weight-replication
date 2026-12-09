@@ -13,6 +13,7 @@ wraps the top-k entry points instead, so every caller is covered:
 """
 
 import functools
+import inspect
 
 from vllm.logger import init_logger
 
@@ -95,13 +96,15 @@ def _no_fused_when_canonical(original):
 
 
 def _qsa_topk(original):
+    # Bound by name: v0.35.0 passes prefill= (and may pass others) as keywords.
+    sig = inspect.signature(original)
+
     @functools.wraps(original)
-    def _topk(logits, visible_blocks, token_topk, compress_ratio, block_indices, *rest):
-        original(
-            logits, visible_blocks, token_topk, compress_ratio, block_indices, *rest
-        )
+    def _topk(*args, **kwargs):
+        original(*args, **kwargs)
         if deterministic_sparse_topk():
-            canonicalize_topk_(logits, block_indices, visible_blocks)
+            a = sig.bind(*args, **kwargs).arguments
+            canonicalize_topk_(a["logits"], a["block_indices"], a["visible_blocks"])
 
     return _topk
 
