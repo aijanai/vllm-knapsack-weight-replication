@@ -57,6 +57,9 @@ def _log_after_load(original: Any) -> Any:
         )
 
         emit_tp_replication_logs()
+        import importlib
+
+        importlib.import_module(_PLANNER).check_after_load(model)
         autotune_patch.after_plan()
         return model
 
@@ -111,9 +114,27 @@ def _wrap_worker(mod: Any) -> None:
     _patching.wrap_method(mod.Worker, "determine_available_memory", _record_profile)
 
 
+def _check_after_create(original: Any) -> Any:
+    def create_model(self, *args, **kwargs):
+        model = original(self, *args, **kwargs)
+        # Built but not loaded: an explicit plan that cannot fit stops here.
+        import importlib
+
+        from vllm.config import get_current_vllm_config
+
+        importlib.import_module(_PLANNER).check_after_create(
+            model, kwargs.get("vllm_config") or get_current_vllm_config()
+        )
+        return model
+
+    return create_model
+
+
 def _wrap_loader(mod: Any) -> None:
     _patching.require(mod.__name__, "BaseModelLoader.load_model")
     _patching.wrap_method(mod.BaseModelLoader, "load_model", _log_after_load)
+    _patching.require(mod.__name__, "BaseModelLoader.create_model")
+    _patching.wrap_method(mod.BaseModelLoader, "create_model", _check_after_create)
 
 
 def _wrap_serve(mod: Any) -> None:

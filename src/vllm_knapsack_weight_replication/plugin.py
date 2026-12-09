@@ -230,4 +230,30 @@ def register() -> None:
                     raise
                 _served.handle(packages, err)
     if patches:
-        logger.info("vllm-knapsack-weight-replication applied: %s", ", ".join(patches))
+        _log_when_configured(
+            "vllm-knapsack-weight-replication applied: %s", ", ".join(patches)
+        )
+
+
+def _log_when_configured(msg: str, *args: object) -> None:
+    """Log now if vLLM's logging is set up, else right after it is: vLLM 0.35
+    configures it after loading plugins in some processes, dropping INFO lines."""
+    import logging
+
+    if logging.getLogger("vllm").handlers or logging.getLogger().handlers:
+        logger.info(msg, *args)
+        return
+    import vllm.logger as vllm_logger
+
+    configure = getattr(vllm_logger, "_configure_vllm_root_logger", None)
+    if configure is None:
+        logger.info(msg, *args)
+        return
+
+    def _configure_vllm_root_logger(*a, **k):
+        out = configure(*a, **k)
+        vllm_logger._configure_vllm_root_logger = configure
+        logger.info(msg, *args)
+        return out
+
+    vllm_logger._configure_vllm_root_logger = _configure_vllm_root_logger

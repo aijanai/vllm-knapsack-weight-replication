@@ -24,6 +24,7 @@ Unset, models keep their per-model replication switches.
 
 import json
 import math
+import re
 import statistics
 import time
 from collections.abc import Iterable
@@ -464,12 +465,16 @@ def memory_budget(
     util = cc.resolved_gpu_memory_utilization
     dev = torch.accelerator.current_device_index()
     usable = torch.cuda.get_device_properties(dev).total_memory * util
-    weights = (
-        weight_bytes
-        if weight_bytes is not None
-        else checkpoint_bytes(vllm_config)
-        / (pc.tensor_parallel_size * pc.pipeline_parallel_size)
-    )
+    if weight_bytes is not None:
+        weights = weight_bytes
+        margin = 0
+    else:
+        weights = tp_checkpoint_bytes(vllm_config)
+        # What the estimate misses (post-load copies, buffers): seen 0.5-4% on GLM-5.3,
+        # DeepSeek-V4.1, Nemotron-H; the KV the sessions need must survive it.
+        margin = max(WEIGHT_MARGIN_MIN_GIB * 2**30, WEIGHT_MARGIN_FRAC * weights)
+    _assumed["tp_weight_bytes"] = int(weights)
+    _assumed["weight_margin"] = int(margin)
     tokens = envs.VLLM_KNAPSACK_SESSION_TOKENS or vllm_config.model_config.max_model_len
     draft_w, draft_kv = draft_memory(
         vllm_config, layer_kv_bytes_per_token, with_mtp_weights=weight_bytes is not None
@@ -492,7 +497,7 @@ def memory_budget(
         if act_bytes is not None
         else (ACT_FIXED_GIB + ACT_PER_KTOK_GIB * mbt / 1024) * 2**30
     )
-    budget = int(usable - weights - kv - act)
+    budget = int(usable - weights - margin - kv - act)
     # KV that earlier plans pushed to host RAM is not on the GPU.
     _assumed.update(
         act_bytes=int(act), kv_bytes=int(kv) - _spilled(), sessions=sessions
@@ -500,11 +505,13 @@ def memory_budget(
     _assumed["tokens"] = tokens
     logger.info(
         "TP replication budget: %.2f GiB usable - %.2f GiB TP weights (%s) - %.2f "
+        "GiB estimate margin - %.2f "
         "GiB KV (%d sessions x %d tokens x %d B/token) - %.2f GiB activations and "
         "graphs (%s) = %.2f GiB. Draft: %.2f GiB weights, %d B/token KV.",
         usable / 2**30,
         weights / 2**30,
         "probe" if weight_bytes is not None else "checkpoint",
+        margin / 2**30,
         kv / 2**30,
         sessions,
         tokens,
@@ -646,7 +653,27 @@ def safetensors_bytes(path: str, keep=lambda name: True) -> int:
     return total
 
 
-def checkpoint_bytes(vllm_config, mtp_only: bool = False) -> int:
+# Tensors plain TP keeps whole on every rank (replicated linears, routers, norms):
+# a TP rank loads them in full, not 1/TP of them.
+WHOLE_IN_TP = re.compile(
+    r"(\.q_a_proj\.|\.kv_a_proj_with_mqa\.|\.wq_a\.|\.wkv\.|\.indexer\.(wk|weights_proj)\."
+    r"|\.gate\.weight$|\.e_score_correction_bias$|_latent_proj\.|norm\.|\.A_log$"
+    r"|\.D$|\.dt_bias$)"
+)
+WEIGHT_MARGIN_MIN_GIB, WEIGHT_MARGIN_FRAC = 1.0, 0.02
+
+
+def tp_checkpoint_bytes(vllm_config) -> float:
+    """Checkpoint weight bytes one TP rank loads: 1/(TP x PP) of the sharded
+    tensors, the WHOLE_IN_TP ones in full (of its PP stage)."""
+    pc = vllm_config.parallel_config
+    tp, pp = pc.tensor_parallel_size, pc.pipeline_parallel_size
+    total = checkpoint_bytes(vllm_config)
+    whole = checkpoint_bytes(vllm_config, keep_name=WHOLE_IN_TP.search)
+    return (total - whole) / (tp * pp) + whole / pp
+
+
+def checkpoint_bytes(vllm_config, mtp_only: bool = False, keep_name=None) -> int:
     """Checkpoint weight bytes the model loads.
 
     For a local checkpoint, the safetensors headers give every tensor's size, and
@@ -665,13 +692,15 @@ def checkpoint_bytes(vllm_config, mtp_only: bool = False) -> int:
     layer = re.compile(r"\.layers\.(\d+)\.")
 
     def keep(name: str) -> bool:
+        if keep_name is not None and not keep_name(name):
+            return False
         m = layer.search(name)
         mtp = m is not None and int(m.group(1)) >= n
         return mtp if mtp_only else (with_mtp or not mtp)
 
     if total := safetensors_bytes(str(mc.model), keep):
         return total
-    if mtp_only:
+    if mtp_only or keep_name is not None:
         return 0
     index = get_hf_file_to_dict("model.safetensors.index.json", mc.model, mc.revision)
     if index and index.get("metadata", {}).get("total_size"):
@@ -753,6 +782,9 @@ def plan_blocks(
             cal.h2d_bytes_per_s / 1e9,
         )
     _budget_used += used
+    _assumed["replicated_weight_bytes"] = _assumed.get(
+        "replicated_weight_bytes", 0
+    ) + sum(b.extra_bytes for b in picked)
     for kind, idx in chosen:
         _plan.setdefault(kind, set()).add(idx)
     for kind in sorted({b.kind for b in blocks}):
@@ -774,6 +806,76 @@ def plan_blocks(
         ", ".join(f"{s} B {t * 1e6:.1f} us" for s, t in cal.ar_s.items()),
         cal.hbm_bytes_per_s / 1e9,
         time.perf_counter() - start,
+    )
+
+
+def check_after_create(model, vllm_config) -> None:
+    """Refuse an explicit layer list that cannot fit, before any weight loads.
+
+    The model is built, so its parameters (replicated blocks included) hold this
+    rank's weights; with the estimate margin and the activation reserve they must
+    leave room in the usable memory, or vLLM would fail later on the KV cache.
+    """
+    m = mode()
+    if not m or m == "auto" or not _replicated:
+        return
+    if vllm_config.parallel_config.tensor_parallel_size == 1:
+        return
+    weights = sum(t.numel() * t.element_size() for t in model.parameters())
+    weights += sum(t.numel() * t.element_size() for t in model.buffers())
+    margin = max(WEIGHT_MARGIN_MIN_GIB * 2**30, WEIGHT_MARGIN_FRAC * weights)
+    mbt = vllm_config.scheduler_config.max_num_batched_tokens
+    act = (ACT_FIXED_GIB + ACT_PER_KTOK_GIB * mbt / 1024) * 2**30
+    util = vllm_config.cache_config.resolved_gpu_memory_utilization
+    dev = torch.accelerator.current_device_index()
+    usable = torch.cuda.get_device_properties(dev).total_memory * util
+    left = usable - weights - margin - act
+    counts = ", ".join(f"{n} {k}" for k, n in sorted(replicated_counts().items()))
+    if left > 0:
+        logger.info(
+            "TP replication: plan %r (%s blocks) holds %.2f GiB of weights per "
+            "rank; %.2f GiB left for the KV cache after margin and activations.",
+            m,
+            counts,
+            weights / 2**30,
+            left / 2**30,
+        )
+        return
+    msg = (
+        f"TP replication: VLLM_KNAPSACK_PLAN={m!r} replicates {counts} blocks and "
+        f"this rank would hold {weights / 2**30:.2f} GiB of weights; with "
+        f"{margin / 2**30:.2f} GiB of margin for loading and {act / 2**30:.2f} GiB "
+        "for activations and CUDA graphs (estimate) that exceeds the "
+        f"{usable / 2**30:.2f} GiB usable, so no KV cache would fit. Use "
+        "VLLM_KNAPSACK_PLAN=auto, fewer layers, more GPUs or a higher "
+        "--gpu-memory-utilization; VLLM_KNAPSACK_ALLOW_OVERSIZED_PLAN=1 starts anyway."
+    )
+    if not envs.VLLM_KNAPSACK_ALLOW_OVERSIZED_PLAN:
+        raise ValueError(msg)
+    logger.warning("%s Starting anyway.", msg)
+
+
+def check_after_load(model) -> None:
+    """Warn if the loaded weights exceed what the plan's budget assumed."""
+    if "tp_weight_bytes" not in _assumed:
+        return
+    loaded = sum(t.numel() * t.element_size() for t in model.parameters())
+    loaded += sum(t.numel() * t.element_size() for t in model.buffers())
+    assumed = _assumed["tp_weight_bytes"] + _assumed.get("replicated_weight_bytes", 0)
+    over = loaded - assumed
+    tolerance = max(_assumed.get("weight_margin", 0), 2**28)
+    log = logger.warning if over > tolerance else logger.info
+    log(
+        "TP replication: this rank loaded %.2f GiB of weights; the budget assumed "
+        "%.2f GiB (plain TP) + %.2f GiB (replicated) with %.2f GiB of margin.%s",
+        loaded / 2**30,
+        _assumed["tp_weight_bytes"] / 2**30,
+        _assumed.get("replicated_weight_bytes", 0) / 2**30,
+        _assumed.get("weight_margin", 0) / 2**30,
+        " The KV planned for the sessions may not fit: run the probe "
+        "(VLLM_KNAPSACK_PROBE=1, single node) or lower VLLM_KNAPSACK_SESSIONS."
+        if over > tolerance
+        else "",
     )
 
 

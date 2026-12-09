@@ -14,11 +14,6 @@ in plain checkpoint order (no shard-major rows).
 
 import pytest
 import torch
-from tests.v1.attention.utils import (
-    BatchSpec,
-    create_common_attn_metadata,
-    create_vllm_config,
-)
 from vllm.config import set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor import parameter
@@ -26,6 +21,15 @@ from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.mamba import mamba_mixer2, mamba_mixer2_groups
 from vllm.model_executor.model_loader import weight_utils
 from vllm.v1.kv_cache_interface import MambaSpec
+
+# vLLM's own test helpers: in a source checkout, not in wheels or official images.
+_utils = pytest.importorskip(
+    "tests.v1.attention.utils", reason="needs vLLM's tests package (source checkout)"
+)
+BatchSpec = _utils.BatchSpec
+create_common_attn_metadata = _utils.create_common_attn_metadata
+create_vllm_config = _utils.create_vllm_config
+
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="needs a CUDA GPU"

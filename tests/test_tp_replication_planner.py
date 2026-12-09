@@ -122,7 +122,10 @@ def test_plan_blocks_auto_single_rank_is_a_noop(dist_init, plan_env, monkeypatch
 def test_memory_budget_from_sessions(monkeypatch):
     monkeypatch.setenv("VLLM_KNAPSACK_SESSIONS", "8")
     monkeypatch.setenv("VLLM_KNAPSACK_SESSION_TOKENS", "131072")
-    monkeypatch.setattr(P, "checkpoint_bytes", lambda mc: 400 * GiB)
+    # No tensor of this fake checkpoint is whole in plain TP.
+    monkeypatch.setattr(
+        P, "checkpoint_bytes", lambda mc, keep_name=None: 0 if keep_name else 400 * GiB
+    )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(resolved_gpu_memory_utilization=0.9),
         parallel_config=SimpleNamespace(
@@ -135,7 +138,8 @@ def test_memory_budget_from_sessions(monkeypatch):
     budget = P.memory_budget(vllm_config, kv_bytes_per_token=612 * 78)
     kv = 8 * 131072 * 612 * 78
     act = (P.ACT_FIXED_GIB + P.ACT_PER_KTOK_GIB * 8) * GiB
-    assert budget == max(int(total * 0.9 - 100 * GiB - kv - act), 0)
+    margin = max(P.WEIGHT_MARGIN_MIN_GIB * GiB, P.WEIGHT_MARGIN_FRAC * 100 * GiB)
+    assert budget == max(int(total * 0.9 - 100 * GiB - margin - kv - act), 0)
     monkeypatch.setenv("VLLM_KNAPSACK_SESSIONS", "0")
     monkeypatch.setenv("VLLM_KNAPSACK_BUDGET_GIB", "3")
     assert P.memory_budget(vllm_config, 612 * 78) == 3 * GiB
@@ -145,7 +149,9 @@ def test_memory_budget_arithmetic(monkeypatch):
     """Same as above without a GPU: fixed device size, budget can go positive."""
     monkeypatch.setenv("VLLM_KNAPSACK_SESSIONS", "2")
     monkeypatch.setenv("VLLM_KNAPSACK_SESSION_TOKENS", "0")
-    monkeypatch.setattr(P, "checkpoint_bytes", lambda mc: 80 * GiB)
+    monkeypatch.setattr(
+        P, "checkpoint_bytes", lambda mc, keep_name=None: 0 if keep_name else 80 * GiB
+    )
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,
@@ -160,9 +166,10 @@ def test_memory_budget_arithmetic(monkeypatch):
         model_config=SimpleNamespace(max_model_len=1 << 20),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
     )
-    # 100 - 40 weights - 2 x 1Mi x 1 KiB = 2 GiB KV - (1.08 + 0.415) activations.
+    # 100 - 40 weights - 1 GiB margin (at least 1 GiB, 2% of 40 is less)
+    # - 2 x 1Mi x 1 KiB = 2 GiB KV - (1.08 + 0.415) activations.
     budget = P.memory_budget(vllm_config, kv_bytes_per_token=1024)
-    assert budget == int((100 - 40 - 2 - 1.495) * GiB)
+    assert budget == int((100 - 40 - 1 - 2 - 1.495) * GiB)
     # Probe-measured weights and reserve replace the estimates.
     budget = P.memory_budget(
         vllm_config, 1024, act_bytes=1 * GiB, weight_bytes=30 * GiB
@@ -894,3 +901,94 @@ def test_shard_major_index_repeats_whole_parts():
     assert idx.tolist() == [0, 1, 4, 5, 6, 7, 2, 3, 4, 5, 6, 7]
     with pytest.raises(ValueError):
         shard_major_index([4, 3], 2)
+
+
+def test_whole_in_tp_names():
+    """Tensors plain TP keeps whole: replicated MLA a-projections, routers, latent
+    projections, indexer keys, norms and Mamba scalars; not the sharded ones."""
+    whole = [
+        "model.layers.3.self_attn.q_a_proj.weight",
+        "model.layers.3.self_attn.kv_a_proj_with_mqa.weight",
+        "model.layers.3.self_attn.indexer.wk.weight",
+        "model.layers.3.mlp.gate.weight",
+        "backbone.layers.1.mixer.gate.weight",
+        "backbone.layers.1.mixer.fc1_latent_proj.weight",
+        "model.layers.3.input_layernorm.weight",
+        "backbone.layers.0.mixer.A_log",
+        "layers.2.attn.wq_a.weight",
+    ]
+    sharded = [
+        "model.layers.3.mlp.gate_proj.weight",
+        "model.layers.3.self_attn.q_b_proj.weight",
+        "model.layers.3.self_attn.o_proj.weight",
+        "model.layers.3.mlp.experts.7.down_proj.weight",
+        "lm_head.weight",
+    ]
+    assert all(P.WHOLE_IN_TP.search(n) for n in whole)
+    assert not any(P.WHOLE_IN_TP.search(n) for n in sharded)
+
+
+def test_tp_checkpoint_bytes_counts_whole_tensors_in_full(monkeypatch):
+    monkeypatch.setattr(
+        P,
+        "checkpoint_bytes",
+        lambda mc, keep_name=None: 4 * GiB if keep_name else 100 * GiB,
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4, pipeline_parallel_size=1
+        )
+    )
+    # 96 GiB sharded over 4 ranks, 4 GiB whole on each.
+    assert P.tp_checkpoint_bytes(vllm_config) == 28 * GiB
+
+
+def _built(weight_gib: float):
+    """A built model whose parameters take `weight_gib` GiB (on the meta device)."""
+    m = torch.nn.Module()
+    m.w = torch.nn.Parameter(
+        torch.empty(int(weight_gib * GiB), dtype=torch.uint8, device="meta"),
+        requires_grad=False,
+    )
+    return m
+
+
+def _created_config(tp: int = 8):
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+        cache_config=SimpleNamespace(resolved_gpu_memory_utilization=0.85),
+    )
+
+
+@pytest.fixture
+def h100(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda d: SimpleNamespace(total_memory=80 * GiB),
+    )
+
+
+def test_explicit_plan_that_cannot_fit_stops_before_loading(
+    plan_env, monkeypatch, h100
+):
+    """GLM-5.3 TP8 with every DSA layer replicated: 73.6 GiB per rank on 80 GB."""
+    plan_env("dsa_attn:0-77")
+    monkeypatch.setattr(P, "_replicated", {("dsa_attn", i) for i in range(78)})
+    with pytest.raises(ValueError, match="VLLM_KNAPSACK_ALLOW_OVERSIZED_PLAN"):
+        P.check_after_create(_built(73.6), _created_config())
+    monkeypatch.setenv("VLLM_KNAPSACK_ALLOW_OVERSIZED_PLAN", "1")
+    P.check_after_create(_built(73.6), _created_config())
+
+
+def test_explicit_plan_that_fits_and_other_modes_pass(plan_env, monkeypatch, h100):
+    monkeypatch.setattr(P, "_replicated", {("dsa_attn", i) for i in range(10)})
+    plan_env("dsa_attn:0-9")
+    P.check_after_create(_built(57.1), _created_config())
+    # "auto" sizes itself from the budget, and no plan replicates nothing.
+    plan_env("auto")
+    P.check_after_create(_built(73.6), _created_config())
+    plan_env("")
+    P.check_after_create(_built(73.6), _created_config())

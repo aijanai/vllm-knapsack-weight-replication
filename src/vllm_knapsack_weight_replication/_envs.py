@@ -80,6 +80,9 @@ FLAGS: dict[str, Callable[[], Any]] = {
     "VLLM_KNAPSACK_BUDGET_GIB": lambda: float(
         os.getenv("VLLM_KNAPSACK_BUDGET_GIB", "0")
     ),
+    # An explicit VLLM_KNAPSACK_PLAN that does not fit the budget stops the start
+    # with an error; this starts it anyway (with a warning).
+    "VLLM_KNAPSACK_ALLOW_OVERSIZED_PLAN": _flag("VLLM_KNAPSACK_ALLOW_OVERSIZED_PLAN"),
     # Host RAM per rank for idle sessions' KV (e.g. vLLM's KV offloading).
     "VLLM_KNAPSACK_KV_OFFLOAD_GIB": lambda: float(
         os.getenv("VLLM_KNAPSACK_KV_OFFLOAD_GIB", "0")
