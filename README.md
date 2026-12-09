@@ -128,13 +128,13 @@ What has run with the plugin installed, per model family and GPU, and on which v
 
 | Model family (checkpoint run) | H100 / GH200 (sm_90) | L40S (sm_89) | RTX PRO 6000 Blackwell Server (sm_120) | DGX Station GB300 (sm_103) |
 |---|---|---|---|---|
-| Qwen3.5 dense MLP (Qwen3.8-27B NVFP4) | ✓ 0.35.0: every layer, `auto`, served | ✓ main 94e09ea83c | – | – |
+| Qwen3.5 dense MLP (Qwen3.8-27B NVFP4) | ✓ 0.35.0: every layer, `auto`, served | ✓ 0.35.0: every layer, `auto` | – | – |
 | GLM-5.x-Next MLA (GLM-5.3-Flash NVFP4) | ✓ 0.35.0: every layer, `auto`, served; ✓ main 94e09ea83c across nodes (NDR InfiniBand) | vLLM has no sparse-MLA backend on sm_89 | – | ✓ main 85a084c38c, across nodes |
 | DSA (GLM-5.3 NVFP4) | ✓ 0.35.0, TP8: `auto`, 10 layers; every layer does not fit (below) | – | – | ✓ main 85a084c38c, across nodes |
 | DeepSeek-V4.1 (DeepSeek-V4.1-Flash NVFP4) | ✓ 0.35.0, TP8: `auto`, 10 layers; every layer does not fit (below) | – | – | – |
-| MiniMax-M3 (MiniMax-M3.1-Flash) | ✓ 0.35.0, TP8 with `--moe-backend marlin --linear-backend marlin` (below): every layer, `auto` | – | ✓ main 94e09ea83c, TP4/TP8 over RoCE | – |
-| Nemotron-H (Nemotron-3-Super-120B-A12B NVFP4) | ✓ 0.35.0: switch (every mixer), `auto` | – | – | – |
-| Qwen4Exp (Qwen3.8-Flash-Next NVFP4) | ✓ 0.35.0: switch (every mixer) | – | – | – |
+| MiniMax-M3 (MiniMax-M3.1-Flash) | ✓ 0.35.0, TP8 with `--moe-backend marlin --linear-backend marlin` (below): every layer, `auto` | ✓ 0.35.0, TP8: `auto`; every layer does not fit in 48 GB | ✓ main 94e09ea83c, TP4/TP8 over RoCE | – |
+| Nemotron-H (Nemotron-3-Super-120B-A12B NVFP4) | ✓ 0.35.0: switch (every mixer), `auto` | ✓ 0.35.0: switch (every mixer), `auto` | – | – |
+| Qwen4Exp (Qwen3.8-Flash-Next NVFP4) | ✓ 0.35.0: switch (every mixer) | ✓ 0.35.0: switch (every mixer) | – | – |
 | Muse Spark (Muse-Spark-Open-816B-A42B NVFP4) | does not fit on 8x 80 GB, plain TP included | – | – | – |
 
 "Served" means also measured end to end with a client at 1 to 32 concurrent requests. On NVLink, replication only adds weight reads (the all-reduce is already cheap): replicating every layer served 15% (GLM-5.3-Flash) to 36-44% (Qwen3.8-27B) fewer tokens per second than plain TP4 on H100, and `auto` chose no layers and matched plain TP. Replication pays off on slow links (PCIe, Ethernet between nodes); see the RFC.
@@ -149,6 +149,7 @@ Runs where the server started and served with the plugin installed, in plain TP 
 | H100 SXM (sm_90) | NVLink, TP4 | main 94e09ea83c | 13.2.1 / 13.5 | Qwen3.8-27B NVFP4 (`qwen35_ffn`), GLM-5.3-Flash NVFP4 (`glm5next_mla`) |
 | H100 SXM, 2 nodes | NDR InfiniBand 400G, TP8 = 4+4 | main 94e09ea83c | 13.2.1 / 13.5 | GLM-5.3-Flash NVFP4 |
 | GH200 | NDR InfiniBand 400G, TP4 = 2+2 (NVLink P2P off) | main 94e09ea83c | 13.2.1 / 13.2 | GLM-5.3-Flash NVFP4 |
+| L40S (sm_89) | PCIe, TP4 and TP8 | 0.35.0 (vllm/vllm-openai:v0.35.0) | 13.2.1 / 13.5 | Qwen3.8-27B NVFP4, Nemotron-3-Super-120B-A12B NVFP4, Qwen3.8-Flash-Next NVFP4, MiniMax-M3.1-Flash |
 | L40S (sm_89) | PCIe, TP4 | main 94e09ea83c | 13.2.1 | Qwen3.8-27B NVFP4 |
 | RTX PRO 6000 Blackwell Server (sm_120) | ConnectX-8 400G RoCE, TP4/TP8 | main 94e09ea83c | 13.2.1 / 13.5 | MiniMax-M3.1-Flash (`minimax_attn`) |
 | DGX Station GB300 (sm_103), 2 nodes | ConnectX-8 back to back, TP2 = 1+1 | main 85a084c38c (wheel) | 13.2.1 / 13.3 | GLM-5.3 NVFP4 (`dsa_attn`), GLM-5.3-Flash NVFP4 (`VLLM_KNAPSACK_GLM5NEXT_MIXER`) |
