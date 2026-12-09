@@ -116,11 +116,28 @@ vllm serve <model> --tensor-parallel-size 2   # unchanged command
 
 ## Compatibility
 
-Supported bases: vLLM release candidate 0.35.0rc2, and vLLM main at 94e09ea83c and at 85a084c38c (2026-11-25, the base of the pull requests). 0.35.0rc2 is a release candidate: the plugin is tested on 0.35.0rc2 and has to be re-verified on 0.35.0 final when it ships. The releases 0.33 and 0.34 are not supported (see below). Newer vLLM builds work while the hook points stay and, for the model pull requests, while the patched symbols keep their source; the error above names the one that moved.
+Supported bases: vLLM 0.35.0, the oldest supported release, and vLLM main at 94e09ea83c and at 85a084c38c (2026-11-25, the base of the pull requests). 0.35.0 is 0.35.0rc2 plus CI-only changes, so the plugin treats them alike. The releases 0.33 and 0.34 are not supported (see below). Newer vLLM builds work while the hook points stay and, for the model pull requests, while the patched symbols keep their source; the error above names the one that moved.
 
-GLM-5.x-Next (`glm5next`, `glm5next_auto`) also carries the pull request rebased onto 94e09ea83c (the vllm/vllm-openai:nightly-94e09ea83c… image): each base has its own copy and manifest (`upstream/glm5next/` for 94e09ea83c, `upstream/glm5next_85a/` for 85a084c38c), and the plugin uses the one whose base hashes the installed vLLM matches. DSA (`dsa`, `dsa_auto`) does the same (`upstream/dsa/` and `upstream/dsa_auto/` for 94e09ea83c, `upstream/dsa_85a/` and `upstream/dsa_auto_85a/` for 85a084c38c). On 0.35.0rc2, DSA, GLM-5.x-Next and Qwen4Exp carry the pull requests ported onto v0.35.0rc2 (`upstream/dsa_035/`, `upstream/glm5next_035/`, `upstream/qwen4exp_035/`); `dsa_auto` and `glm5next_auto` use their 94e09ea83c copies, whose symbols did not change. On 0.35.0rc2, vLLM's sequence-sharded ShardQ (vllm-project/vllm#66041) stays off for replicated DSA layers, which run their whole query projection on every rank. On 94e09ea83c, vLLM's residual sequence parallelism (vllm-project/vllm#68074) is kept off whenever a DSA layer is replicated, by the switch or the plan: the replicated layer's input is whole on every rank.
+GLM-5.x-Next (`glm5next`, `glm5next_auto`) also carries the pull request rebased onto 94e09ea83c (the vllm/vllm-openai:nightly-94e09ea83c… image): each base has its own copy and manifest (`upstream/glm5next/` for 94e09ea83c, `upstream/glm5next_85a/` for 85a084c38c), and the plugin uses the one whose base hashes the installed vLLM matches. DSA (`dsa`, `dsa_auto`) does the same (`upstream/dsa/` and `upstream/dsa_auto/` for 94e09ea83c, `upstream/dsa_85a/` and `upstream/dsa_auto_85a/` for 85a084c38c). On 0.35.0, DSA, GLM-5.x-Next and Qwen4Exp carry the pull requests ported onto v0.35.0rc2 (the same source as 0.35.0) (`upstream/dsa_035/`, `upstream/glm5next_035/`, `upstream/qwen4exp_035/`); `dsa_auto` and `glm5next_auto` use their 94e09ea83c copies, whose symbols did not change. On 0.35.0, vLLM's sequence-sharded ShardQ (vllm-project/vllm#66041) stays off for replicated DSA layers, which run their whole query projection on every rank. On 94e09ea83c, vLLM's residual sequence parallelism (vllm-project/vllm#68074) is kept off whenever a DSA layer is replicated, by the switch or the plan: the replicated layer's input is whole on every rank.
 
-Features that fit each base (as the test suite reports them): on 0.35.0rc2 every feature; on 94e09ea83c every feature except Qwen4Exp (`QwenGatedDeltaNetAttention.__init__` moved); on 85a084c38c every feature. The test suite skips the tests of a feature that does not fit the vLLM it runs against.
+Features that fit each base (as the test suite reports them): on 0.35.0 every feature; on 94e09ea83c every feature except Qwen4Exp (`QwenGatedDeltaNetAttention.__init__` moved); on 85a084c38c every feature. The test suite skips the tests of a feature that does not fit the vLLM it runs against.
+
+### Compatibility matrix
+
+What has run with the plugin installed, per model family and GPU, and on which vLLM. ✓: the model started and generated in plain TP and with replication on, and the greedy text with replication drifts from plain TP about as much as two plain TP starts drift from each other. –: not tried yet. Interconnects and CUDA versions are in the next section.
+
+| Model family (checkpoint run) | H100 / GH200 (sm_90) | L40S (sm_89) | RTX PRO 6000 Blackwell Server (sm_120) | DGX Station GB300 (sm_103) |
+|---|---|---|---|---|
+| Qwen3.5 dense MLP (Qwen3.8-27B NVFP4) | ✓ 0.35.0: every layer, `auto`, served | ✓ main 94e09ea83c | – | – |
+| GLM-5.x-Next MLA (GLM-5.3-Flash NVFP4) | ✓ 0.35.0: every layer, `auto`, served; ✓ main 94e09ea83c across nodes (NDR InfiniBand) | vLLM has no sparse-MLA backend on sm_89 | – | ✓ main 85a084c38c, across nodes |
+| DSA (GLM-5.3 NVFP4) | ✓ 0.35.0, TP8: `auto`, 10 layers; every layer does not fit (below) | – | – | ✓ main 85a084c38c, across nodes |
+| DeepSeek-V4.1 (DeepSeek-V4.1-Flash NVFP4) | ✓ 0.35.0, TP8: `auto`, 10 layers; every layer does not fit (below) | – | – | – |
+| MiniMax-M3 (MiniMax-M3.1-Flash) | vLLM 0.35.0 cannot run it on sm_90 (below) | – | ✓ main 94e09ea83c, TP4/TP8 over RoCE | – |
+| Nemotron-H (Nemotron-3-Super-120B-A12B NVFP4) | ✓ 0.35.0: switch (every mixer), `auto` | – | – | – |
+| Qwen4Exp (Qwen3.8-Flash-Next NVFP4) | ✓ 0.35.0: switch (every mixer) | – | – | – |
+| Muse Spark (Muse-Spark-Open-816B-A42B NVFP4) | – | – | – | – |
+
+"Served" means also measured end to end with a client at 1 to 32 concurrent requests. On NVLink, replication only adds weight reads (the all-reduce is already cheap): replicating every layer served 15% (GLM-5.3-Flash) to 36-44% (Qwen3.8-27B) fewer tokens per second than plain TP4 on H100, and `auto` chose no layers and matched plain TP. Replication pays off on slow links (PCIe, Ethernet between nodes); see the RFC.
 
 ### Where it has run
 
@@ -128,6 +145,7 @@ Runs where the server started and served with the plugin installed, in plain TP 
 
 | GPU | Interconnect | vLLM | CUDA (image / driver) | Models |
 |---|---|---|---|---|
+| H100 SXM (sm_90) | NVLink, TP4 and TP8 | 0.35.0 (vllm/vllm-openai:v0.35.0) | 13.2.1 / 13.5 | Qwen3.8-27B NVFP4, GLM-5.3-Flash NVFP4, GLM-5.3 NVFP4, DeepSeek-V4.1-Flash NVFP4, Nemotron-3-Super-120B-A12B NVFP4, Qwen3.8-Flash-Next NVFP4 |
 | H100 SXM (sm_90) | NVLink, TP4 | main 94e09ea83c | 13.2.1 / 13.5 | Qwen3.8-27B NVFP4 (`qwen35_ffn`), GLM-5.3-Flash NVFP4 (`glm5next_mla`) |
 | H100 SXM, 2 nodes | NDR InfiniBand 400G, TP8 = 4+4 | main 94e09ea83c | 13.2.1 / 13.5 | GLM-5.3-Flash NVFP4 |
 | GH200 | NDR InfiniBand 400G, TP4 = 2+2 (NVLink P2P off) | main 94e09ea83c | 13.2.1 / 13.2 | GLM-5.3-Flash NVFP4 |
@@ -139,7 +157,8 @@ Runs where the server started and served with the plugin installed, in plain TP 
 Not supported:
 - GLM-5.3-Flash on sm_89 (L40S, RTX 4090): vLLM itself has no sparse-MLA attention backend there, so it fails in plain TP too.
 - vLLM releases 0.33.0 and 0.34.0: the plugin stops at startup with `HookPointMissing` (`SparseIndexerTopk.forward_prefill`), before loading anything. They will not be supported.
-- vLLM 0.35.0rc2 has been checked with the test suite only, not yet served end to end; 0.35.0 final has not been tested.
+- MiniMax-M3.1-Flash on Hopper with vLLM 0.35.0: vLLM's NVFP4 kernel there does not support the checkpoint's per-token activation scales (`Per-token NVFP4 activation scales are not supported by HUMMING`), so it fails in plain TP too.
+- Replicating every layer can leave no memory for the KV cache: at TP8 on 80 GB H100, every DSA layer of GLM-5.3 (78 layers, +18.9 GiB per GPU) and every attention mixer of DeepSeek-V4.1-Flash (+11.4 GiB per GPU) do not fit, and vLLM stops at startup (CUDA out of memory, or no memory for the cache blocks). Use `VLLM_KNAPSACK_PLAN=auto`, which sizes the plan to the memory left, or name fewer layers.
 
 Two traps of vLLM main 94e09ea83c in multi-node serving, with or without the plugin:
 - Automatic NUMA binding crashes the headless node (`Executable was changed during NUMA binding context`): pass `--no-numa-bind`.
@@ -154,7 +173,7 @@ pip install -e '.[test]'
 pytest tests
 ```
 
-The suite runs on CPU, plus a few tests that need a CUDA GPU and skip without one; on an RTX 4090 against 85a084c38c: 325 passed, 3 skipped; against 0.35.0rc2: 327 passed, 2 skipped. Without the patches, the top-k tests fail (negative control). End-to-end runs of the plugin are listed under [Where it has run](#where-it-has-run).
+The suite runs on CPU, plus a few tests that need a CUDA GPU and skip without one; on an RTX 4090 against 85a084c38c: 325 passed, 3 skipped; against 0.35.0rc2: 327 passed, 2 skipped; in the vllm/vllm-openai:v0.35.0 image on an H100: 331 passed, with one module not collected (`test_nemotron_h_mamba_head_groups_gpu.py` imports vLLM's own `tests` package, which the image does not ship). Without the patches, the top-k tests fail (negative control). End-to-end runs of the plugin are listed under [Where it has run](#where-it-has-run).
 
 ## License
 
