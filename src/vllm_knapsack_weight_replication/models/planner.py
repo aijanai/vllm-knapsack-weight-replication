@@ -69,11 +69,26 @@ def _probe_first(original: Any) -> Any:
 
         if getattr(args, "model_tag", None) is not None:
             args.model = args.model_tag
+        multi_node = getattr(args, "headless", False) or getattr(args, "nnodes", 1) > 1
         if (
             envs.VLLM_KNAPSACK_PROBE
             and envs.VLLM_KNAPSACK_PLAN.strip() == "auto"
-            and not getattr(args, "headless", False)
-            and getattr(args, "nnodes", 1) == 1
+            and multi_node
+            and not envs.VLLM_KNAPSACK_PROBE_RESULT
+        ):
+            # The probe needs every node at once, so serve cannot start it here.
+            from vllm.logger import init_logger
+
+            init_logger("vllm.knapsack").warning(
+                "TP replication: VLLM_KNAPSACK_PROBE=1 does not run on a multi-node "
+                "server; the plan will be modeled, not measured. Run the probe on "
+                "every node first and set VLLM_KNAPSACK_PROBE_RESULT (README, "
+                "'Probe on several nodes')."
+            )
+        if (
+            envs.VLLM_KNAPSACK_PROBE
+            and envs.VLLM_KNAPSACK_PLAN.strip() == "auto"
+            and not multi_node
         ):
             import importlib
             import sys
