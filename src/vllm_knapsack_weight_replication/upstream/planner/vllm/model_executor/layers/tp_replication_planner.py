@@ -495,7 +495,11 @@ def memory_budget(
         if act_bytes is not None
         else (ACT_FIXED_GIB + ACT_PER_KTOK_GIB * mbt / 1024) * 2**30
     )
-    budget = int(usable - weights - margin - kv - act)
+    # The estimate covers torch memory only; the CUDA context and the NCCL
+    # buffers (~3 GiB with RoCE peers) are already allocated, so measure them.
+    # The probe's reserve includes them.
+    non_torch = non_torch_bytes(dev) if act_bytes is None else 0
+    budget = int(usable - weights - margin - kv - act - non_torch)
     # KV that earlier plans pushed to host RAM is not on the GPU.
     _assumed.update(
         act_bytes=int(act), kv_bytes=int(kv) - _spilled(), sessions=sessions
@@ -505,7 +509,8 @@ def memory_budget(
         "TP replication budget: %.2f GiB usable - %.2f GiB TP weights (%s) - %.2f "
         "GiB estimate margin - %.2f "
         "GiB KV (%d sessions x %d tokens x %d B/token) - %.2f GiB activations and "
-        "graphs (%s) = %.2f GiB. Draft: %.2f GiB weights, %d B/token KV.",
+        "graphs (%s) - %.2f GiB non-torch (CUDA context, NCCL) = %.2f GiB. Draft: "
+        "%.2f GiB weights, %d B/token KV.",
         usable / 2**30,
         weights / 2**30,
         "probe" if weight_bytes is not None else "checkpoint",
@@ -516,11 +521,22 @@ def memory_budget(
         kv_bytes_per_token,
         act / 2**30,
         "probe" if act_bytes is not None else "estimate",
+        non_torch / 2**30,
         budget / 2**30,
         draft_w / 2**30,
         draft_kv,
     )
     return max(budget, 0)
+
+
+def non_torch_bytes(dev: int) -> int:
+    """GPU memory in use outside torch's allocator (CUDA context, NCCL, cuBLAS);
+    0 when it cannot be read."""
+    try:
+        free, total = torch.cuda.mem_get_info(dev)
+        return max(int(total - free - torch.cuda.memory_reserved(dev)), 0)
+    except Exception:
+        return 0
 
 
 def draft_memory(

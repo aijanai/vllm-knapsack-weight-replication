@@ -1100,3 +1100,38 @@ def test_checkpoint_layers_without_model_prefix(tmp_path):
     vc.speculative_config = None
     assert P.tp_checkpoint_layer_bytes(vc, 2) == [2 * 4 / 2, 2 * 40 / 2]
     assert P.checkpoint_bytes(vc) == 2 * (4 + 40 + 16)
+
+
+def test_memory_budget_charges_non_torch_memory(monkeypatch):
+    # Without the probe, the CUDA context and NCCL buffers already in use come off
+    # the budget (GLM-5.3 on 2x GB300: ~3 GiB left no KV cache).
+    monkeypatch.setenv("VLLM_KNAPSACK_SESSIONS", "1")
+    monkeypatch.setenv("VLLM_KNAPSACK_SESSION_TOKENS", "1")
+    monkeypatch.setattr(
+        P, "checkpoint_bytes", lambda mc, keep_name=None: 0 if keep_name else 80 * GiB
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda d: SimpleNamespace(total_memory=100 * GiB),
+    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda d: (40 * GiB, 100 * GiB))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d: 57 * GiB)
+    vc = SimpleNamespace(
+        cache_config=SimpleNamespace(resolved_gpu_memory_utilization=1.0),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2, pipeline_parallel_size=1
+        ),
+        model_config=SimpleNamespace(max_model_len=1 << 20),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
+    )
+    # 60 GiB in use, 57 of them torch's: 3 GiB non-torch.
+    with_nt = P.memory_budget(vc, kv_bytes_per_token=0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d: 60 * GiB)
+    assert P.memory_budget(vc, kv_bytes_per_token=0) - with_nt == 3 * GiB
+    # The probe's reserve already includes it.
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d: 57 * GiB)
+    a = P.memory_budget(vc, 0, act_bytes=GiB, weight_bytes=40 * GiB)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d: 60 * GiB)
+    assert P.memory_budget(vc, 0, act_bytes=GiB, weight_bytes=40 * GiB) == a
