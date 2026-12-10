@@ -145,7 +145,7 @@ What has run with the plugin installed, per model family and GPU, and on which v
 | Model family (checkpoint run) | H100 / GH200 (sm_90) | L40S (sm_89) | RTX PRO 6000 Blackwell Server (sm_120) | DGX Station GB300 (sm_103) |
 |---|---|---|---|---|
 | Qwen3.5 dense MLP (Qwen3.8-27B NVFP4) | ✓ 0.35.0: every layer, `auto`, served | ✓ 0.35.0: every layer, `auto` | – | ✓ 0.35.0, TP2 across nodes: every layer, `auto` |
-| GLM-5.x-Next MLA (GLM-5.3-Flash NVFP4) | ✓ 0.35.0: every layer, `auto`, served; ✓ main 94e09ea83c across nodes (NDR InfiniBand) | vLLM has no sparse-MLA backend on sm_89 | – | ✓ main 85a084c38c, across nodes; on 0.35.0 plain TP only, replication hits a known issue (below) |
+| GLM-5.x-Next MLA (GLM-5.3-Flash NVFP4) | ✓ 0.35.0: every layer, `auto`, served; ✓ main 94e09ea83c across nodes (NDR InfiniBand) | vLLM has no sparse-MLA backend on sm_89 | – | ✓ main 85a084c38c, across nodes; ✓ 0.35.0, TP2 across nodes: every layer, `auto` (0.5.7 or later) |
 | DSA (GLM-5.3 NVFP4) | ✓ 0.35.0, TP8: `auto`, 10 layers; every layer does not fit (below) | – | – | ✓ main 85a084c38c, across nodes; ✓ 0.35.0, TP2 across nodes: `auto` with a probe result (56/77 layers); every layer does not fit |
 | DeepSeek-V4.1 (DeepSeek-V4.1-Flash NVFP4) | ✓ 0.35.0, TP8: `auto`, 10 layers; every layer does not fit (below) | – | – | ✓ 0.35.0, TP2 across nodes: every layer, `auto` |
 | MiniMax-M3 (MiniMax-M3.1-Flash) | ✓ 0.35.0, TP8 with `--moe-backend marlin --linear-backend marlin` (below): every layer, `auto` | ✓ 0.35.0, TP8: `auto`; every layer does not fit in 48 GB | ✓ main 94e09ea83c, TP4/TP8 over RoCE | ✓ 0.35.0, TP2 across nodes: every layer, `auto` |
@@ -168,7 +168,7 @@ Runs where the server started and served with the plugin installed, in plain TP 
 | L40S (sm_89) | PCIe, TP4 and TP8 | 0.35.0 (vllm/vllm-openai:v0.35.0) | 13.2.1 / 13.5 | Qwen3.8-27B NVFP4, Nemotron-3-Super-120B-A12B NVFP4, Qwen3.8-Flash-Next NVFP4, MiniMax-M3.1-Flash |
 | L40S (sm_89) | PCIe, TP4 | main 94e09ea83c | 13.2.1 | Qwen3.8-27B NVFP4 |
 | RTX PRO 6000 Blackwell Server (sm_120) | ConnectX-8 400G RoCE, TP4/TP8 | main 94e09ea83c | 13.2.1 / 13.5 | MiniMax-M3.1-Flash (`minimax_attn`) |
-| DGX Station GB300 (sm_103), 2 nodes | ConnectX-8 back to back, TP2 = 1+1 | 0.35.0 (vllm/vllm-openai:v0.35.0, arm64) | 13.2.1 / 13.3 | Qwen3.8-27B NVFP4, GLM-5.3 NVFP4, DeepSeek-V4.1-Flash NVFP4, Nemotron-3-Super-120B-A12B NVFP4, Qwen3.8-Flash-Next NVFP4, MiniMax-M3.1-Flash; GLM-5.3-Flash NVFP4 plain TP only |
+| DGX Station GB300 (sm_103), 2 nodes | ConnectX-8 back to back, TP2 = 1+1 | 0.35.0 (vllm/vllm-openai:v0.35.0, arm64) | 13.2.1 / 13.3 | Qwen3.8-27B NVFP4, GLM-5.3 NVFP4, DeepSeek-V4.1-Flash NVFP4, Nemotron-3-Super-120B-A12B NVFP4, Qwen3.8-Flash-Next NVFP4, MiniMax-M3.1-Flash, GLM-5.3-Flash NVFP4 (0.5.7) |
 | DGX Station GB300 (sm_103), 2 nodes | ConnectX-8 back to back, TP2 = 1+1 | main 85a084c38c (wheel) | 13.2.1 / 13.3 | GLM-5.3 NVFP4 (`dsa_attn`), GLM-5.3-Flash NVFP4 (`VLLM_KNAPSACK_GLM5NEXT_MIXER`) |
 | RTX 4090 (sm_89) | single GPU | main 85a084c38c | 13.0 | test suite and GPU tests |
 
@@ -176,7 +176,7 @@ Not supported:
 - GLM-5.3-Flash on sm_89 (L40S, RTX 4090): vLLM itself has no sparse-MLA attention backend there, so it fails in plain TP too.
 - vLLM releases 0.33.0 and 0.34.0: the plugin stops at startup with `HookPointMissing` (`SparseIndexerTopk.forward_prefill`), before loading anything. They will not be supported.
 - NVFP4 checkpoints on Hopper with vLLM 0.35.0: vLLM picks its HUMMING NVFP4 kernels by default, and some checkpoints refuse them in plain TP too: MiniMax-M3.1-Flash (`Per-token NVFP4 activation scales are not supported by HUMMING`) and Muse Spark (`MuseSpark NVFP4 MoE requires FLASHINFER_TRTLLM or Marlin on Hopper`). Pass `--moe-backend marlin --linear-backend marlin`; with them MiniMax-M3.1-Flash runs with and without replication.
-- GLM-5.x-Next on DGX Station GB300 with vLLM 0.35.0 (0.5.5 and 0.5.6): the canonical sparse top-k, which every replication plan turns on, fails with an illegal memory access in vLLM's compressed-pool prefill path of the GLM-5.x-Next indexer, during the warmup. Plain TP runs; the same plans run on H100. A fix is in progress.
+- Before 0.5.7, GLM-5.x-Next replication on DGX Station GB300 with vLLM 0.35.0 failed at startup with an illegal memory access in the canonical sparse top-k (warmup over an uninitialized KV cache left top-k slots unwritten); fixed in 0.5.7.
 - Replicating every layer can leave no memory for the KV cache: at TP8 on 80 GB H100, every DSA layer of GLM-5.3 (78 layers, +18.9 GiB per GPU) and every attention mixer of DeepSeek-V4.1-Flash (+11.4 GiB per GPU) do not fit, and vLLM stops at startup (CUDA out of memory, or no memory for the cache blocks). Use `VLLM_KNAPSACK_PLAN=auto`, which sizes the plan to the memory left, or name fewer layers.
 
 Two traps of vLLM main 94e09ea83c in multi-node serving, with or without the plugin:
