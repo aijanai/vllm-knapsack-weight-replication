@@ -495,10 +495,15 @@ def memory_budget(
         if act_bytes is not None
         else (ACT_FIXED_GIB + ACT_PER_KTOK_GIB * mbt / 1024) * 2**30
     )
-    # The estimate covers torch memory only; the CUDA context and the NCCL
-    # buffers (~3 GiB with RoCE peers) are already allocated, so measure them.
-    # The probe's reserve includes them.
-    non_torch = non_torch_bytes(dev) if act_bytes is None else 0
+    # The estimate covers torch memory only. Non-torch memory in use now (CUDA
+    # context, NCCL) is measured; what comes after planning (graph pools, later
+    # NCCL buffers) is not, so a fixed reserve covers it: seen 4.2 GiB on
+    # GLM-5.3 TP2 over RoCE. The probe's measured reserve includes both.
+    non_torch = (
+        non_torch_bytes(dev) + int(NON_TORCH_GROWTH_GIB * 2**30)
+        if act_bytes is None
+        else 0
+    )
     budget = int(usable - weights - margin - kv - act - non_torch)
     # KV that earlier plans pushed to host RAM is not on the GPU.
     _assumed.update(
@@ -509,7 +514,7 @@ def memory_budget(
         "TP replication budget: %.2f GiB usable - %.2f GiB TP weights (%s) - %.2f "
         "GiB estimate margin - %.2f "
         "GiB KV (%d sessions x %d tokens x %d B/token) - %.2f GiB activations and "
-        "graphs (%s) - %.2f GiB non-torch (CUDA context, NCCL) = %.2f GiB. Draft: "
+        "graphs (%s) - %.2f GiB non-torch (CUDA context, NCCL; in use + reserve) = %.2f GiB. Draft: "
         "%.2f GiB weights, %d B/token KV.",
         usable / 2**30,
         weights / 2**30,
@@ -675,6 +680,8 @@ WHOLE_IN_TP = re.compile(
     r"|\.D$|\.dt_bias$)"
 )
 WEIGHT_MARGIN_MIN_GIB, WEIGHT_MARGIN_FRAC = 1.0, 0.02
+# Non-torch memory allocated after the plan, when no probe measured it.
+NON_TORCH_GROWTH_GIB = 4.5
 
 
 def tp_checkpoint_bytes(vllm_config) -> float:

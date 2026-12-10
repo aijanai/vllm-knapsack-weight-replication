@@ -167,9 +167,10 @@ def test_memory_budget_arithmetic(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
     )
     # 100 - 40 weights - 1 GiB margin (at least 1 GiB, 2% of 40 is less)
-    # - 2 x 1Mi x 1 KiB = 2 GiB KV - (1.08 + 0.415) activations.
+    # - 2 x 1Mi x 1 KiB = 2 GiB KV - (1.08 + 0.415) activations - the non-torch
+    # reserve (nothing measurable without a GPU).
     budget = P.memory_budget(vllm_config, kv_bytes_per_token=1024)
-    assert budget == int((100 - 40 - 1 - 2 - 1.495) * GiB)
+    assert budget == int((100 - 40 - 1 - 2 - 1.495 - P.NON_TORCH_GROWTH_GIB) * GiB)
     # Probe-measured weights and reserve replace the estimates; the margin stays
     # (the probe extrapolates the layers it did not build).
     budget = P.memory_budget(
