@@ -1017,3 +1017,17 @@ def test_layer_overrides_cut_a_flattened_text_config(tmp_path):
     hf = get_config(str(tmp_path), trust_remote_code=True, hf_overrides_kw=o)
     text = get_hf_text_config(hf)
     assert text.num_hidden_layers == 4 and text.num_attention_heads == 4
+
+
+def test_named_probe_result_must_exist(tmp_path, monkeypatch):
+    # An explicitly named result that is missing stops the start instead of
+    # silently planning from the cost model.
+    monkeypatch.setenv("VLLM_KNAPSACK_PROBE_RESULT", str(tmp_path / "missing.json"))
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        Q.load_result(SimpleNamespace())
+    (tmp_path / "bad.json").write_text("{not json")
+    monkeypatch.setenv("VLLM_KNAPSACK_PROBE_RESULT", str(tmp_path / "bad.json"))
+    with pytest.raises(RuntimeError, match="cannot be read"):
+        Q.load_result(SimpleNamespace())
+    monkeypatch.delenv("VLLM_KNAPSACK_PROBE_RESULT")
+    assert Q.load_result(SimpleNamespace()) is None

@@ -184,10 +184,18 @@ def decoder_layers(model, vllm_config):
 def load_result(vllm_config) -> dict | None:
     """The probe result named by VLLM_KNAPSACK_PROBE_RESULT, if it matches."""
     path = envs.VLLM_KNAPSACK_PROBE_RESULT
-    if not path or not os.path.exists(path):
+    if not path:
         return None
-    with open(path) as f:
-        result = json.load(f)
+    # Named explicitly: planning without it would silently model the gains.
+    try:
+        with open(path) as f:
+            result = json.load(f)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(
+            f"VLLM_KNAPSACK_PROBE_RESULT={path} cannot be read ({e}). Run the probe "
+            "first (README, 'Probe on several nodes'), or unset the variable to "
+            "plan from the cost model."
+        ) from e
     if result.get("fields") != config_fields(vllm_config):
         logger.warning(
             "TP replication probe result %s was taken with %s, this server runs %s; "
