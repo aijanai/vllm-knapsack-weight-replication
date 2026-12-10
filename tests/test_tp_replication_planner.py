@@ -170,17 +170,18 @@ def test_memory_budget_arithmetic(monkeypatch):
     # - 2 x 1Mi x 1 KiB = 2 GiB KV - (1.08 + 0.415) activations.
     budget = P.memory_budget(vllm_config, kv_bytes_per_token=1024)
     assert budget == int((100 - 40 - 1 - 2 - 1.495) * GiB)
-    # Probe-measured weights and reserve replace the estimates.
+    # Probe-measured weights and reserve replace the estimates; the margin stays
+    # (the probe extrapolates the layers it did not build).
     budget = P.memory_budget(
         vllm_config, 1024, act_bytes=1 * GiB, weight_bytes=30 * GiB
     )
-    assert budget == int((100 - 30 - 2 - 1) * GiB)
+    assert budget == int((100 - 30 - 1 - 2 - 1) * GiB)
     # --kv-cache-memory-bytes fixes the KV instead of the sessions.
     vllm_config.cache_config.kv_cache_memory_bytes = 20 * GiB
     budget = P.memory_budget(
         vllm_config, 1024, act_bytes=1 * GiB, weight_bytes=30 * GiB
     )
-    assert budget == int((100 - 30 - 20 - 1) * GiB)
+    assert budget == int((100 - 30 - 1 - 20 - 1) * GiB)
 
 
 def test_parse_spec_wildcard_and_none(plan_env):

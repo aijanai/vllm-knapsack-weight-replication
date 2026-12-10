@@ -465,14 +465,11 @@ def memory_budget(
     util = cc.resolved_gpu_memory_utilization
     dev = torch.accelerator.current_device_index()
     usable = torch.cuda.get_device_properties(dev).total_memory * util
-    if weight_bytes is not None:
-        weights = weight_bytes
-        margin = 0
-    else:
-        weights = tp_checkpoint_bytes(vllm_config)
-        # What the estimate misses (post-load copies, buffers): seen 0.5-4% on GLM-5.3,
-        # DeepSeek-V4.1, Nemotron-H; the KV the sessions need must survive it.
-        margin = max(WEIGHT_MARGIN_MIN_GIB * 2**30, WEIGHT_MARGIN_FRAC * weights)
+    weights = weight_bytes if weight_bytes is not None else tp_checkpoint_bytes(vllm_config)
+    # What the estimate misses (post-load copies, buffers; for a probe, the layers
+    # it did not build): seen 0.5-4% on GLM-5.3, DeepSeek-V4.1, Nemotron-H, and
+    # 1% short with a DeepSeek-V4.1 probe; the KV the sessions need must survive it.
+    margin = max(WEIGHT_MARGIN_MIN_GIB * 2**30, WEIGHT_MARGIN_FRAC * weights)
     _assumed["tp_weight_bytes"] = int(weights)
     _assumed["weight_margin"] = int(margin)
     _assumed["weights_from"] = "probe" if weight_bytes is not None else "checkpoint"
