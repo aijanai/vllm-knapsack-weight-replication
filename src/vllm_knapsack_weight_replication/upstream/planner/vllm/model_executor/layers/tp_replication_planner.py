@@ -685,7 +685,7 @@ def tp_checkpoint_layer_bytes(vllm_config, n: int) -> list[float] | None:
     import regex as re
 
     tp = vllm_config.parallel_config.tensor_parallel_size
-    layer = re.compile(r"\.layers\.(\d+)\.")
+    layer = re.compile(r"(?:^|\.)layers\.(\d+)\.")
     sizes = [0.0] * n
     files = glob.glob(os.path.join(str(vllm_config.model_config.model), "*.safetensors"))
     if not files:
@@ -721,7 +721,7 @@ def checkpoint_bytes(vllm_config, mtp_only: bool = False, keep_name=None) -> int
     # Multimodal configs keep the decoder's layer count in their text config.
     n = getattr(mc, "hf_text_config", mc.hf_config).num_hidden_layers
     with_mtp = vllm_config.speculative_config is not None
-    layer = re.compile(r"\.layers\.(\d+)\.")
+    layer = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
     def keep(name: str) -> bool:
         if keep_name is not None and not keep_name(name):

@@ -1074,3 +1074,28 @@ def test_apply_probe_scales_unprobed_layers_by_checkpoint_size(tmp_path, monkeyp
     P.apply_probe(cal, vc)
     # Measured 1 + 8; layers 2, 3, 5 = 8 x (100/800); layer 4 = 8 x (800/800).
     assert cal.tp_weight_bytes == pytest.approx((1 + 8 + 1 + 1 + 8 + 1) * GiB)
+
+
+def test_checkpoint_layers_without_model_prefix(tmp_path):
+    # DeepSeek-V4.1's checkpoint names tensors "layers.N...." (no "model."):
+    # per-layer sizes and the MTP cut must still see the layer index.
+    from safetensors.torch import save_file
+
+    save_file(
+        {
+            "layers.0.w": torch.zeros(4, dtype=torch.bfloat16),
+            "layers.1.engram.embed.weight": torch.zeros(40, dtype=torch.bfloat16),
+            "layers.2.w": torch.zeros(100, dtype=torch.bfloat16),  # MTP
+            "embed.weight": torch.zeros(16, dtype=torch.bfloat16),
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+    mc = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        hf_config=SimpleNamespace(num_hidden_layers=2),
+    )
+    vc = _vllm_config(model_config=mc)
+    vc.speculative_config = None
+    assert P.tp_checkpoint_layer_bytes(vc, 2) == [2 * 4 / 2, 2 * 40 / 2]
+    assert P.checkpoint_bytes(vc) == 2 * (4 + 40 + 16)
