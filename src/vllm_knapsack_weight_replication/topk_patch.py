@@ -59,8 +59,10 @@ def _prefill(original):
         deterministic = _exact_backend(self)
         original(self, logits, row_starts, row_ends, topk_indices, topk_tokens)
         # Rows index their own columns [0, row_ends) only without row_starts.
+        # The kernel fills the first topk_tokens slots; the destination can be
+        # wider (GLM-5.x-Next's kpool prefill on Blackwell), uninitialized past them.
         if deterministic and row_starts is None:
-            canonicalize_topk_(logits, topk_indices, row_ends)
+            canonicalize_topk_(logits, topk_indices[:, :topk_tokens], row_ends)
 
     return forward_prefill
 
