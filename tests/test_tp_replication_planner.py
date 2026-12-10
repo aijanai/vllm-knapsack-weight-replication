@@ -1031,3 +1031,46 @@ def test_named_probe_result_must_exist(tmp_path, monkeypatch):
         Q.load_result(SimpleNamespace())
     monkeypatch.delenv("VLLM_KNAPSACK_PROBE_RESULT")
     assert Q.load_result(SimpleNamespace()) is None
+
+
+def test_apply_probe_scales_unprobed_layers_by_checkpoint_size(tmp_path, monkeypatch):
+    # DeepSeek-V4.1: Engram layers 1 and 4 hold an 8x table; the probe sees
+    # layers 0-1 only, so layer 4 must not take layer 1's... nor layer 0's size.
+    from safetensors.torch import save_file
+
+    def t(n):
+        return torch.zeros(n, dtype=torch.bfloat16)
+
+    save_file(
+        {
+            **{f"model.layers.{i}.mlp.w": t(100) for i in range(6)},
+            "model.layers.1.engram.table": t(700),
+            "model.layers.4.engram.table": t(700),
+            "model.layers.6.mtp.w": t(5000),  # past num_hidden_layers: ignored
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+    mc = SimpleNamespace(
+        model=str(tmp_path), hf_config=SimpleNamespace(num_hidden_layers=6)
+    )
+    vc = _vllm_config(model_config=mc)
+    path = tmp_path / "probe.json"
+    path.write_text(
+        json.dumps(
+            dict(
+                fields=Q.config_fields(vc),
+                layers=2,
+                decode_bs=8,
+                ctx=4096,
+                reserve_bytes={"tp": GiB},
+                layer_bytes=[1 * GiB, 8 * GiB],
+                other_weight_bytes=0,
+                step_s={},
+            )
+        )
+    )
+    monkeypatch.setenv("VLLM_KNAPSACK_PROBE_RESULT", str(path))
+    cal = _cal()
+    P.apply_probe(cal, vc)
+    # Measured 1 + 8; layers 2, 3, 5 = 8 x (100/800); layer 4 = 8 x (800/800).
+    assert cal.tp_weight_bytes == pytest.approx((1 + 8 + 1 + 1 + 8 + 1) * GiB)

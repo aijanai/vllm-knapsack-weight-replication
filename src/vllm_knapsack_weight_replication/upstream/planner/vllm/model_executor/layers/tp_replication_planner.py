@@ -673,6 +673,37 @@ def tp_checkpoint_bytes(vllm_config) -> float:
     return (total - whole) / (tp * pp) + whole / pp
 
 
+def tp_checkpoint_layer_bytes(vllm_config, n: int) -> list[float] | None:
+    """Checkpoint bytes one TP rank loads per decoder layer 0..n-1 (WHOLE_IN_TP
+    tensors in full, the rest 1/TP), from the local safetensors headers; None
+    without them."""
+    import glob
+    import os
+    import struct
+
+    import regex as re
+
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    layer = re.compile(r"\.layers\.(\d+)\.")
+    sizes = [0.0] * n
+    files = glob.glob(os.path.join(str(vllm_config.model_config.model), "*.safetensors"))
+    if not files:
+        return None
+    for f_path in files:
+        with open(f_path, "rb") as f:
+            (size,) = struct.unpack("<Q", f.read(8))
+            header = json.loads(f.read(size))
+        for name, meta in header.items():
+            m = layer.search(name) if name != "__metadata__" else None
+            if m is None or int(m.group(1)) >= n:
+                continue
+            start, end = meta["data_offsets"]
+            sizes[int(m.group(1))] += (end - start) / (
+                1 if WHOLE_IN_TP.search(name) else tp
+            )
+    return sizes
+
+
 def checkpoint_bytes(vllm_config, mtp_only: bool = False, keep_name=None) -> int:
     """Checkpoint weight bytes the model loads.
 
@@ -902,13 +933,24 @@ def apply_probe(cal: Calibration, vllm_config, blocks: Iterable[Block] = ()) -> 
         )
         return
     cal.act_peak_bytes = max(result["reserve_bytes"].values())
-    # Real decoder layers past the probe's take the size of its last one.
+    # Real decoder layers past the probe's: the last probed layer's size, scaled
+    # by their checkpoint size (a DeepSeek-V4.1 Engram layer is ~8x the others).
     lb = result["layer_bytes"]
     mc = vllm_config.model_config
     n = getattr(mc, "hf_text_config", mc.hf_config).num_hidden_layers
     if lb and vllm_config.parallel_config.pipeline_parallel_size == 1:
-        cal.tp_weight_bytes = result["other_weight_bytes"] + sum(
-            lb[min(i, len(lb) - 1)] for i in range(n)
+        ck = tp_checkpoint_layer_bytes(vllm_config, n)
+        last = len(lb) - 1
+
+        def size(i: int) -> float:
+            if i <= last:
+                return lb[i]
+            if ck and ck[last] > 0:
+                return lb[last] * ck[i] / ck[last]
+            return lb[last]
+
+        cal.tp_weight_bytes = int(
+            result["other_weight_bytes"] + sum(size(i) for i in range(n))
         )
     step = result["step_s"]
     if step.get("tp") is not None and step.get("rep") is not None:
