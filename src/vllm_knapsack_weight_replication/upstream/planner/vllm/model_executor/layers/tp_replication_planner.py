@@ -475,6 +475,7 @@ def memory_budget(
         margin = max(WEIGHT_MARGIN_MIN_GIB * 2**30, WEIGHT_MARGIN_FRAC * weights)
     _assumed["tp_weight_bytes"] = int(weights)
     _assumed["weight_margin"] = int(margin)
+    _assumed["weights_from"] = "probe" if weight_bytes is not None else "checkpoint"
     tokens = envs.VLLM_KNAPSACK_SESSION_TOKENS or vllm_config.model_config.max_model_len
     draft_w, draft_kv = draft_memory(
         vllm_config, layer_kv_bytes_per_token, with_mtp_weights=weight_bytes is not None
@@ -565,7 +566,7 @@ def draft_memory(
 
 
 # What the budget assumed, checked once vLLM has profiled the real model.
-_assumed: dict[str, int] = {}
+_assumed: dict[str, int | str] = {}
 
 
 def kv_spill(cal: Calibration) -> tuple[int, float]:
@@ -903,8 +904,14 @@ def check_after_load(model) -> None:
         _assumed["tp_weight_bytes"] / 2**30,
         _assumed.get("replicated_weight_bytes", 0) / 2**30,
         _assumed.get("weight_margin", 0) / 2**30,
-        " The KV planned for the sessions may not fit: run the probe "
-        "(VLLM_KNAPSACK_PROBE=1, single node) or lower VLLM_KNAPSACK_SESSIONS."
+        (
+            " The KV planned for the sessions may not fit: rerun the probe with "
+            "more --layers or lower VLLM_KNAPSACK_SESSIONS."
+            if _assumed.get("weights_from") == "probe"
+            else " The KV planned for the sessions may not fit: run the probe "
+            "(VLLM_KNAPSACK_PROBE=1; on several nodes see the README) or lower "
+            "VLLM_KNAPSACK_SESSIONS."
+        )
         if over > tolerance
         else "",
     )
@@ -1017,7 +1024,7 @@ def _apply_probe_gains(
             on, off = (
                 (det, nsq) if already_canonical else (times["tp"], times["tp_noshardq"])
             )
-            shardq_loss = probe_layer_gain_s(on, off, 1)
+            shardq_loss = probe_layer_gain_s(on, off, 1, f"ShardQ effect on the {what}")
             if shardq_loss > 0:
                 logger.warning(
                     "TP replication probe: ShardQ slows the %s by %.1f us (%.0f%%) "
@@ -1028,13 +1035,20 @@ def _apply_probe_gains(
                     100 * shardq_loss / statistics.median(on),
                 )
             none = off if shardq_loss > 0 else on
-            return gain, max(probe_layer_gain_s(nsq, none, 1), 0.0)
+            return gain, max(
+                probe_layer_gain_s(nsq, none, 1, f"fixed cost per {what}"), 0.0
+            )
         fixed = 0.0
         if det and not already_canonical:
-            fixed += max(probe_layer_gain_s(det, times["tp"], 1), 0.0)
+            fixed += max(
+                probe_layer_gain_s(det, times["tp"], 1, f"canonical top-k cost per {what}"),
+                0.0,
+            )
         if det and nsq:
             # TP layers of a partial plan lose ShardQ (prefill only).
-            fixed += max(probe_layer_gain_s(nsq, det, 1), 0.0)
+            fixed += max(
+                probe_layer_gain_s(nsq, det, 1, f"ShardQ-off cost per {what}"), 0.0
+            )
         return gain, fixed
 
     g_dec, c_dec = phase(result["step_s"], "decode step")
@@ -1084,7 +1098,9 @@ def _apply_probe_gains(
     )
 
 
-def probe_layer_gain_s(tp: list[float], rep: list[float], layers: int) -> float:
+def probe_layer_gain_s(
+    tp: list[float], rep: list[float], layers: int, what: str = ""
+) -> float:
     """Per-layer gain from the probe's rounds; 0 when it is within the noise.
 
     Noise: 3 robust sigmas (1.4826 x median absolute deviation) of the
@@ -1101,9 +1117,10 @@ def probe_layer_gain_s(tp: list[float], rep: list[float], layers: int) -> float:
     if abs(diff) <= noise:
         logger.info(
             "TP replication probe: step difference %.1f us is within the noise "
-            "(%.1f us); no layer counts as faster replicated.",
+            "(%.1f us); %s.",
             diff * 1e6,
             noise * 1e6,
+            f"{what} counted as zero" if what else "no layer counts as faster replicated",
         )
         return 0.0
     return diff / layers
