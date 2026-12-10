@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -1136,3 +1137,47 @@ def test_memory_budget_charges_non_torch_memory(monkeypatch):
     a = P.memory_budget(vc, 0, act_bytes=GiB, weight_bytes=40 * GiB)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d: 60 * GiB)
     assert P.memory_budget(vc, 0, act_bytes=GiB, weight_bytes=40 * GiB) == a
+
+
+def test_extensible_kv_margin_mirrors_vllm():
+    on = SimpleNamespace(enable_extensible_kv_cache=True, kv_cache_memory_bytes=None)
+    off = SimpleNamespace(enable_extensible_kv_cache=False, kv_cache_memory_bytes=None)
+    fixed = SimpleNamespace(enable_extensible_kv_cache=True, kv_cache_memory_bytes=GiB)
+    try:
+        from vllm.v1.worker import extensible_kv_cache as ext
+    except ImportError:
+        pytest.skip("no extensible KV cache in this vLLM")
+    # GLM-5.3 on 2x GB300: a 7.72 GiB transient peak keeps 0.75 x 7.72 free too.
+    m = P.extensible_kv_margin(on, 7.72 * GiB)
+    assert m == int(
+        max(ext.KV_CACHE_MARGIN_FLOOR_BYTES, 0.75 * 7.72 * GiB)
+        + ext.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    )
+    assert P.extensible_kv_margin(off, 7.72 * GiB) == 0
+    assert P.extensible_kv_margin(fixed, 7.72 * GiB) == 0
+
+
+def test_check_after_warmup_warns_when_kv_is_short(caplog):
+    P._assumed.clear()
+    P._assumed.update(kv_bytes=4 * GiB, sessions=8, tokens=2304)
+    logging.getLogger("vllm").propagate = True
+    with caplog.at_level(logging.WARNING):
+        P.check_after_warmup(1 * GiB)
+    assert (
+        "after warmup" in caplog.text and "Lower VLLM_KNAPSACK_SESSIONS" in caplog.text
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        P.check_after_warmup(5 * GiB)
+    assert "Lower" not in caplog.text
+    P._assumed.clear()
+
+
+def test_warmup_hook_reports_the_kv_bytes(monkeypatch):
+    from vllm_knapsack_weight_replication.models import planner as M
+
+    seen = []
+    monkeypatch.setattr(P, "check_after_warmup", seen.append)
+    wrapped = M._check_warmup(lambda kv, *a, **k: 3)
+    assert wrapped(SimpleNamespace(bytes_per_block=1000), "cfg", "dev") == 3
+    assert seen == [3000]

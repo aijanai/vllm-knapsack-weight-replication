@@ -500,7 +500,8 @@ def memory_budget(
     # NCCL buffers) is not, so a fixed reserve covers it: seen 4.2 GiB on
     # GLM-5.3 TP2 over RoCE. The probe's measured reserve includes both.
     non_torch = (
-        non_torch_bytes(dev) + int(NON_TORCH_GROWTH_GIB * 2**30)
+        non_torch_bytes(dev)
+        + max(int(NON_TORCH_GROWTH_GIB * 2**30), extensible_kv_margin(cc, act))
         if act_bytes is None
         else 0
     )
@@ -532,6 +533,25 @@ def memory_budget(
         draft_kv,
     )
     return max(budget, 0)
+
+
+def extensible_kv_margin(cache_config, act_bytes: float) -> int:
+    """What vLLM's extensible KV cache keeps free after warmup besides the
+    transient peak (vllm/v1/worker/extensible_kv_cache.py): max(floor, fraction x
+    peak) plus its non-torch reserve; 0 without that cache or with a fixed KV."""
+    if not getattr(cache_config, "enable_extensible_kv_cache", False) or getattr(
+        cache_config, "kv_cache_memory_bytes", None
+    ):
+        return 0
+    try:
+        from vllm.v1.worker import extensible_kv_cache as ext
+    except ImportError:
+        return 0
+    floor = getattr(ext, "KV_CACHE_MARGIN_FLOOR_BYTES", 1 << 30)
+    frac = getattr(ext, "KV_CACHE_MARGIN_FRACTION", 0.75)
+    return int(
+        max(floor, frac * act_bytes) + getattr(ext, "KV_CACHE_NON_TORCH_RESERVE_BYTES", 0)
+    )
 
 
 def non_torch_bytes(dev: int) -> int:
@@ -619,6 +639,27 @@ def kv_spill(cal: Calibration) -> tuple[int, float]:
     return spill, cost
 
 
+def check_after_warmup(kv_cache_bytes: int) -> None:
+    """Warn if the KV cache vLLM sized after warmup (extensible KV cache) holds
+    less than the sessions the plan kept room for."""
+    if not _assumed or "kv_fixed" in _assumed:
+        return
+    need = _assumed["kv_bytes"]
+    log = logger.warning if kv_cache_bytes < need else logger.info
+    log(
+        "TP replication: vLLM sized the KV cache at %.2f GiB after warmup; the "
+        "%d sessions x %d tokens planned need %.2f GiB.%s",
+        kv_cache_bytes / 2**30,
+        _assumed["sessions"],
+        _assumed["tokens"],
+        need / 2**30,
+        " Lower VLLM_KNAPSACK_SESSIONS, leave --gpu-memory-utilization unset, or "
+        "run the probe."
+        if kv_cache_bytes < need
+        else "",
+    )
+
+
 def check_after_profile(reserve_bytes: int, kv_available_bytes: int) -> None:
     """Warn if the real profile run breaks what the plan assumed.
 
@@ -626,7 +667,8 @@ def check_after_profile(reserve_bytes: int, kv_available_bytes: int) -> None:
     """
     if not _assumed:
         return
-    if reserve_bytes > _assumed["act_bytes"] * 1.05:
+    over = reserve_bytes - _assumed["act_bytes"]
+    if over > max(_assumed["act_bytes"] * 0.05, _assumed.get("weight_margin", 0)):
         logger.warning(
             "TP replication: activations, graphs and non-torch memory took %.2f "
             "GiB, the plan assumed %.2f GiB; rerun the probe for this setup.",

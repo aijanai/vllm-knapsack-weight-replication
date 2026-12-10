@@ -109,9 +109,25 @@ def _probe_first(original: Any) -> Any:
     return cmd
 
 
+def _check_warmup(original: Any) -> Any:
+    def measure_kv_cache_blocks(kv_cache, *args, **kwargs):
+        num_blocks = original(kv_cache, *args, **kwargs)
+        import importlib
+
+        importlib.import_module(_PLANNER).check_after_warmup(
+            num_blocks * kv_cache.bytes_per_block
+        )
+        return num_blocks
+
+    return measure_kv_cache_blocks
+
+
 def _wrap_worker(mod: Any) -> None:
     _patching.require(mod.__name__, "Worker.determine_available_memory")
     _patching.wrap_method(mod.Worker, "determine_available_memory", _record_profile)
+    # vLLM 0.35's extensible KV cache sizes the final KV after warmup.
+    if callable(getattr(mod, "measure_kv_cache_blocks", None)):
+        mod.measure_kv_cache_blocks = _check_warmup(mod.measure_kv_cache_blocks)
 
 
 def _check_after_create(original: Any) -> Any:
