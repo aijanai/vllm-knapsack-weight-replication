@@ -992,3 +992,28 @@ def test_explicit_plan_that_fits_and_other_modes_pass(plan_env, monkeypatch, h10
     P.check_after_create(_built(73.6), _created_config())
     plan_env("")
     P.check_after_create(_built(73.6), _created_config())
+
+
+def test_layer_overrides_cut_a_flattened_text_config(tmp_path):
+    # DeepSeek-V4.1: config.json nests the decoder in text_config, but vLLM's
+    # DeepseekV41Config flattens it, so a nested override would replace it.
+    cfg = dict(
+        architectures=["DeepseekV41ForCausalLM"],
+        model_type="deepseek_v41",
+        text_config=dict(
+            num_hidden_layers=6,
+            num_attention_heads=4,
+            hidden_size=64,
+            compress_ratios=[0, 4, 128, 4, 128, 4],
+        ),
+        vision_config=dict(num_hidden_layers=2),
+    )
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    o = Q.layer_overrides([str(tmp_path), "--trust-remote-code"], 4)
+    assert o == {"num_hidden_layers": 4, "compress_ratios": [0, 4, 128, 4]}
+    # Applied as vLLM applies flat hf_overrides, the text config stays whole.
+    from vllm.transformers_utils.config import get_config, get_hf_text_config
+
+    hf = get_config(str(tmp_path), trust_remote_code=True, hf_overrides_kw=o)
+    text = get_hf_text_config(hf)
+    assert text.num_hidden_layers == 4 and text.num_attention_heads == 4

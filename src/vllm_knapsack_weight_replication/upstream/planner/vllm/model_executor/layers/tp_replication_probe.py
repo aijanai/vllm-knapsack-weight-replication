@@ -342,7 +342,32 @@ def layer_overrides(serve_args: list[str], layers: int) -> dict:
         return {"num_hidden_layers": layers, **cut}
     sub = config[key]
     cut = _cut(sub, _num_layers(sub), layers, True)
+    if not _keeps_nested_config(serve_args, key):
+        # vLLM's config class flattens the text config (DeepSeek-V4.1): a nested
+        # override would replace it, so cut the flattened fields instead.
+        return {"num_hidden_layers": layers, **cut}
     return {key: {"num_hidden_layers": layers, **cut}}
+
+
+def _keeps_nested_config(serve_args: list[str], key: str) -> bool:
+    """Whether vLLM's config for the served model keeps `key` as a nested
+    config, the only case a nested hf_overrides dict updates in place."""
+    try:
+        from transformers import PreTrainedConfig
+
+        from vllm.transformers_utils.config import get_config
+
+        path = _arg(serve_args, "--model") or next(
+            a for a in serve_args if not a.startswith("-")
+        )
+        hf = get_config(
+            path,
+            trust_remote_code="--trust-remote-code" in serve_args,
+            revision=_arg(serve_args, "--revision"),
+        )
+    except Exception:
+        return True
+    return isinstance(getattr(hf, key, None), PreTrainedConfig)
 
 
 def _variant_env(variant: str, layers: int, out: str = "") -> dict:
