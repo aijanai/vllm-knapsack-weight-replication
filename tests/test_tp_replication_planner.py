@@ -148,6 +148,7 @@ def test_memory_budget_from_sessions(monkeypatch):
 
 def test_memory_budget_arithmetic(monkeypatch):
     """Same as above without a GPU: fixed device size, budget can go positive."""
+    monkeypatch.setattr(P, "non_torch_bytes", lambda dev: 0)  # a real GPU has some
     monkeypatch.setenv("VLLM_KNAPSACK_SESSIONS", "2")
     monkeypatch.setenv("VLLM_KNAPSACK_SESSION_TOKENS", "0")
     monkeypatch.setattr(
