@@ -317,6 +317,17 @@ def test_probe_gain_inside_noise_is_zero():
     assert P.probe_layer_gain_s([0.8, 0.81], [1.0, 1.01], 4) < 0
 
 
+def test_probe_cost_is_never_zeroed_as_noise():
+    # GLM-5.3 NVFP4, MTP 4, bs16 on GB300: rep 0.5 ms slower per decode step on 8
+    # layers, inside 3 sigmas of one round; zeroed, the plan lost 1.5% served.
+    tpdet_nsq = [7.318, 6.992, 7.321, 7.117, 7.228, 7.084, 6.978, 6.949, 7.052, 7.172]
+    rep = [7.623, 7.495, 7.849, 7.443, 7.61, 7.474, 7.788, 7.729, 7.582, 7.478]
+    g = P.probe_layer_gain_s([t * 1e-3 for t in tpdet_nsq], [t * 1e-3 for t in rep], 8)
+    assert g == pytest.approx(-(7.5961 - 7.1007) * 1e-3 / 8, rel=0.01)
+    # A gain needs 3 standard errors of the medians, not 3 sigmas of a round.
+    assert P.probe_layer_gain_s(rep, tpdet_nsq, 8) > 0
+
+
 def test_probe_gain_ignores_one_outlier_round():
     # GB300 probe: one 164.9 ms tpdet chunk among ~117 ms vetoed a 32 ms gain.
     tpdet = [0.1172, 0.1175, 0.1169, 0.1649, 0.1173, 0.1171]

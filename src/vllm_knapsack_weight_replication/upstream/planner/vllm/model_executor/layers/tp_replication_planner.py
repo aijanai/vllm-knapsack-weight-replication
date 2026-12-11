@@ -1068,6 +1068,10 @@ def _apply_probe_gains(
 
     kind_gains: dict[str, list[float]] = {}
 
+    def cost(slow: list[float], fast: list[float]) -> float:
+        # A fixed cost is never zeroed as noise: that would favor replication.
+        return max(statistics.median(slow) - statistics.median(fast), 0.0)
+
     def phase(times: dict | None, what: str) -> tuple[float, float]:
         if not times or times.get("rep") is None:
             return 0.0, 0.0
@@ -1097,20 +1101,13 @@ def _apply_probe_gains(
                     100 * shardq_loss / statistics.median(on),
                 )
             none = off if shardq_loss > 0 else on
-            return gain, max(
-                probe_layer_gain_s(nsq, none, 1, f"fixed cost per {what}"), 0.0
-            )
+            return gain, cost(nsq, none)
         fixed = 0.0
         if det and not already_canonical:
-            fixed += max(
-                probe_layer_gain_s(det, times["tp"], 1, f"canonical top-k cost per {what}"),
-                0.0,
-            )
+            fixed += cost(det, times["tp"])
         if det and nsq:
             # TP layers of a partial plan lose ShardQ (prefill only).
-            fixed += max(
-                probe_layer_gain_s(nsq, det, 1, f"ShardQ-off cost per {what}"), 0.0
-            )
+            fixed += cost(nsq, det)
         return gain, fixed
 
     g_dec, c_dec = phase(result["step_s"], "decode step")
@@ -1163,20 +1160,24 @@ def _apply_probe_gains(
 def probe_layer_gain_s(
     tp: list[float], rep: list[float], layers: int, what: str = ""
 ) -> float:
-    """Per-layer gain from the probe's rounds; 0 when it is within the noise.
+    """Per-layer gain from the probe's rounds; a gain within the noise is 0.
 
-    Noise: 3 robust sigmas (1.4826 x median absolute deviation) of the
-    noisier run, so one outlier round cannot veto a real difference.
+    A cost (replication slower) is never zeroed: that would favor replication.
+    Noise: 3 standard errors of the difference of the medians, from robust
+    sigmas (1.4826 x median absolute deviation), so one outlier round cannot
+    veto a real difference and ten rounds resolve less than one round's spread.
     """
+    import math
     import statistics
 
-    def mad(xs: list[float]) -> float:
+    def se(xs: list[float]) -> float:
         m = statistics.median(xs)
-        return statistics.median(abs(x - m) for x in xs)
+        mad = statistics.median(abs(x - m) for x in xs)
+        return 1.2533 * 1.4826 * mad / math.sqrt(len(xs))
 
     diff = statistics.median(tp) - statistics.median(rep)
-    noise = 3 * 1.4826 * max(mad(tp), mad(rep))
-    if abs(diff) <= noise:
+    noise = 3 * math.hypot(se(tp), se(rep))
+    if 0 < diff <= noise:
         logger.info(
             "TP replication probe: step difference %.1f us is within the noise "
             "(%.1f us); %s.",
