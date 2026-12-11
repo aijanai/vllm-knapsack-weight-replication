@@ -1119,8 +1119,10 @@ def _apply_probe_gains(
     if isl or osl:
         mbt = result.get("mbt") or vllm_config.scheduler_config.max_num_batched_tokens
         # A chunk's gain scales with its tokens (GEMMs, all-reduce bytes): a
-        # request prefills ISL tokens, not ceil(ISL / mbt) full chunks.
-        chunks = isl / mbt if isl and result.get("prefill_s") else 0
+        # request prefills ISL tokens, not ceil(ISL / mbt) full chunks. While it
+        # decodes, the other DECODE_BS - 1 requests' prefills stall it too.
+        running = max(result.get("decode_bs") or 1, 1)
+        chunks = running * isl / mbt if isl and result.get("prefill_s") else 0
         # Under speculative decoding a step verifies 1 + k tokens per request
         # (as the probe measured it) and emits 1 + the accepted ones.
         accept = envs.VLLM_KNAPSACK_SPEC_ACCEPT

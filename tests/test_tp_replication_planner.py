@@ -416,6 +416,25 @@ def test_probe_gains_per_decode_step(monkeypatch):
     assert cal.fixed_cost_s == pytest.approx(100e-6)
 
 
+def test_probe_prefill_counts_the_running_requests_prompts(monkeypatch):
+    # GLM-5.3 NVFP4 2k/256 on GB300: at 64 running requests the 56-layer plan
+    # served +5-7%, at 1-4 -2% per user; 0.25 own chunks alone said "none".
+    monkeypatch.setenv("VLLM_KNAPSACK_ISL", "2048")
+    monkeypatch.setenv("VLLM_KNAPSACK_OSL", "256")
+    monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
+    step = {"tp": [6.461e-3] * 3, "tpdet": [6.461e-3] * 3, "rep": [6.795e-3] * 3}
+    pf = {"tp": [0.123456] * 3, "tpdet": [0.123456] * 3, "rep": [0.082346] * 3}
+    g_dec, g_pf = (6.461e-3 - 6.795e-3) / 8, (0.123456 - 0.082346) / 8
+    for running, chunks in ((64, 16), (1, 0.25)):
+        r = _probe_result(
+            layers=8, mbt=8192, decode_bs=running, step_s=step, prefill_s=pf
+        )
+        cal = _cal()
+        P._apply_probe_gains(cal, r, _vllm_config())
+        assert cal.layer_gain_s == pytest.approx(chunks * g_pf + 256 * g_dec)
+        assert (cal.layer_gain_s > 0) == (running == 64)
+
+
 def test_probe_gains_per_request(monkeypatch):
     monkeypatch.setenv("VLLM_KNAPSACK_ISL", "8192")
     monkeypatch.setenv("VLLM_KNAPSACK_OSL", "10")
