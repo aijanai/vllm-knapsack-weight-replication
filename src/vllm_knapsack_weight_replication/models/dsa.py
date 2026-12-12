@@ -13,7 +13,7 @@ upstream's sequence-sharded ShardQ stays off for replicated layers),
 residual sequence parallelism off) and `upstream/dsa_85a/manifest.py` (85a084c38c).
 """
 
-from vllm_knapsack_weight_replication import _transplant
+from vllm_knapsack_weight_replication import _transplant, sorted_topk
 from vllm_knapsack_weight_replication.upstream.dsa import manifest
 from vllm_knapsack_weight_replication.upstream.dsa_035 import (
     manifest as manifest_035,
@@ -30,3 +30,5 @@ MANIFESTS = (manifest_035, manifest, manifest_85a)
 
 def apply() -> None:
     _transplant.apply_manifest(_transplant.pick(MANIFESTS, FLAG), FLAG)
+    # After the transplant: the same sort in one launch (see sorted_topk).
+    sorted_topk.install("vllm.models.deepseek_v32.attention", "DeepseekV32Attention")

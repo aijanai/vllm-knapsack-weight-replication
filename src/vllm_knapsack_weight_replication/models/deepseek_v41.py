@@ -10,7 +10,7 @@ version of each changed symbol is transplanted in memory when vLLM imports the
 module (see `_transplant`); the list is in `upstream/dsv41/manifest.py`.
 """
 
-from vllm_knapsack_weight_replication import _transplant
+from vllm_knapsack_weight_replication import _transplant, sorted_topk
 from vllm_knapsack_weight_replication.upstream.dsv41 import manifest
 
 FLAG = "VLLM_KNAPSACK_DSV41_MIXER"
@@ -18,3 +18,5 @@ FLAG = "VLLM_KNAPSACK_DSV41_MIXER"
 
 def apply() -> None:
     _transplant.apply_manifest(manifest, FLAG)
+    # After the transplant: the same sort in one launch (see sorted_topk).
+    sorted_topk.install("vllm.models.deepseek_v41.attention", "DeepseekV4Attention")

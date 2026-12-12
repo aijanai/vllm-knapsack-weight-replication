@@ -10,7 +10,7 @@ import types
 
 import pytest
 
-from vllm_knapsack_weight_replication import _transplant
+from vllm_knapsack_weight_replication import _transplant, sorted_topk
 from vllm_knapsack_weight_replication._patching import HookPointMissing
 from vllm_knapsack_weight_replication.models import dsa as dsa_patch
 from vllm_knapsack_weight_replication.models import dsa_auto as dsa_auto_patch
@@ -83,6 +83,8 @@ def test_symbols_are_the_pull_request_version(entry):
         if not callable(value) or isinstance(value, type):
             continue
         fn = inspect.unwrap(getattr(value, "__func__", value))
+        if fn is sorted_topk._sort_topk_indices:  # the package's one-launch sort
+            continue
         if "old_init" in fn.__code__.co_freevars:  # support_torch_compile wrapper
             fn = fn.__closure__[fn.__code__.co_freevars.index("old_init")].cell_contents
         if not fn.__code__.co_filename.endswith(entry["file"]):
@@ -92,6 +94,14 @@ def test_symbols_are_the_pull_request_version(entry):
             assert other[name][0] == pr[name][0], name
             continue
         assert fn.__code__.co_firstlineno >= pr[name][2], name
+
+
+def test_replicated_layers_sort_in_one_launch():
+    from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+
+    for cls in (DeepseekV32Attention, DeepseekV4Attention):
+        assert cls._sort_topk_indices is sorted_topk._sort_topk_indices, cls
 
 
 def test_routing_helpers_exist():

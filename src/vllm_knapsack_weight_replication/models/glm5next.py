@@ -13,7 +13,7 @@ each changed symbol is transplanted in memory when vLLM imports the module (see
 matches is used.
 """
 
-from vllm_knapsack_weight_replication import _transplant
+from vllm_knapsack_weight_replication import _transplant, sorted_topk
 from vllm_knapsack_weight_replication.upstream.glm5next import manifest
 from vllm_knapsack_weight_replication.upstream.glm5next_035 import (
     manifest as manifest_035,
@@ -30,3 +30,7 @@ MANIFESTS = (manifest_035, manifest, manifest_85a)
 
 def apply() -> None:
     _transplant.apply_manifest(_transplant.pick(MANIFESTS, FLAG), FLAG)
+    # After the transplant: the same sort in one launch (see sorted_topk).
+    sorted_topk.install(
+        "vllm.model_executor.layers.mla", "MultiHeadLatentAttentionWrapper"
+    )
