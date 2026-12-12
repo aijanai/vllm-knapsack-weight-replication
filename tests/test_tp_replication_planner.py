@@ -425,10 +425,11 @@ def test_probe_prefill_counts_the_running_requests_prompts(monkeypatch):
     step = {"tp": [6.461e-3] * 3, "tpdet": [6.461e-3] * 3, "rep": [6.795e-3] * 3}
     pf = {"tp": [0.123456] * 3, "tpdet": [0.123456] * 3, "rep": [0.082346] * 3}
     g_dec, g_pf = (6.461e-3 - 6.795e-3) / 8, (0.123456 - 0.082346) / 8
+    # The planned DECODE_BS counts, not the batch the cached probe ran at (0.5.9
+    # took the probe's 64 and planned 1-56 at DECODE_BS=1 too).
     for running, chunks in ((64, 16), (1, 0.25)):
-        r = _probe_result(
-            layers=8, mbt=8192, decode_bs=running, step_s=step, prefill_s=pf
-        )
+        monkeypatch.setenv("VLLM_KNAPSACK_DECODE_BS", str(running))
+        r = _probe_result(layers=8, mbt=8192, decode_bs=64, step_s=step, prefill_s=pf)
         cal = _cal()
         P._apply_probe_gains(cal, r, _vllm_config())
         assert cal.layer_gain_s == pytest.approx(chunks * g_pf + 256 * g_dec)
