@@ -1,5 +1,6 @@
-# Microbench: the PR's where+sort+where+copy vs the one-launch sort, each 20x in one CUDA graph.
+# Microbench: the PR's where+sort+where+copy vs the one-launch sort, 20x per CUDA graph.
 import torch
+
 from vllm_knapsack_weight_replication import sorted_topk
 
 
