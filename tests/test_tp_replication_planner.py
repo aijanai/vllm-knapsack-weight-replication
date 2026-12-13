@@ -1241,3 +1241,83 @@ def test_agree_budget_single_rank(monkeypatch):
         dist, "get_tp_group", lambda: SimpleNamespace(world_size=1, cpu_group=None)
     )
     assert P.agree_budget(5 * GiB) == 5 * GiB
+
+
+def test_plan_names_a_cost_class(plan_env):
+    # "<kind>@<cls>" replicates that class alone; the bare kind still covers all.
+    plan_env("dsa_attn@idx:0-7")
+    assert P.should_replicate("dsa_attn", 2, legacy=False, cls="idx")
+    assert not P.should_replicate("dsa_attn", 3, legacy=False, cls="shared")
+    assert not P.should_replicate("dsa_attn", 4, legacy=False)
+    assert P.replicated_class_counts().get("dsa_attn@idx", 0) >= 1
+
+
+def test_plan_kind_covers_every_class(plan_env, monkeypatch):
+    monkeypatch.setattr(P, "_replicated_cls", set())
+    plan_env("dsa_attn:1-56")
+    assert P.should_replicate("dsa_attn", 2, legacy=False, cls="idx")
+    assert P.should_replicate("dsa_attn", 3, legacy=False, cls="shared")
+    assert P.replicated_class_counts() == {"dsa_attn@idx": 1, "dsa_attn@shared": 1}
+
+
+def test_probe_gains_per_cost_class(monkeypatch):
+    """GLM-5.3: layers with their own indexer cost more replicated (top-k sort)
+    than layers that reuse one; each class gets its own measured gain."""
+    for k in ("VLLM_KNAPSACK_ISL", "VLLM_KNAPSACK_OSL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
+    r = _probe_result(
+        replicated={"dsa_attn": 4},
+        replicated_classes={"dsa_attn@idx": 2, "dsa_attn@shared": 2},
+    )
+    r["step_s"]["rep:dsa_attn@idx"] = [1.06e-3] * 3  # 20 us per idx layer
+    r["step_s"]["rep:dsa_attn@shared"] = [1.00e-3] * 3  # 50 us per shared layer
+    cal = _cal()
+    P._apply_probe_gains(cal, r, _vllm_config())
+    assert cal.kind_gain_s == pytest.approx(
+        {"dsa_attn@idx": 20e-6, "dsa_attn@shared": 50e-6}
+    )
+    idx = P.Block("dsa_attn", 2, 1, 14336, cls="idx")
+    shared = P.Block("dsa_attn", 3, 1, 14336, cls="shared")
+    assert P.block_gain_s(idx, cal) == pytest.approx(20e-6)
+    assert P.block_gain_s(shared, cal) == pytest.approx(50e-6)
+    # A block without a class keeps the per-layer gain of "rep".
+    assert P.block_gain_s(P.Block("dsa_attn", 4, 1, 14336), cal) == pytest.approx(50e-6)
+
+
+def test_probe_class_absent_from_the_cut_model(monkeypatch):
+    # DSV4.1 cut to few layers may hold no index source: no gain, not a bogus one.
+    for k in ("VLLM_KNAPSACK_ISL", "VLLM_KNAPSACK_OSL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
+    r = _probe_result(replicated_classes={"dsv41_mixer@shared": 4})
+    r["step_s"]["rep:dsv41_mixer@idx"] = [1.10e-3] * 3
+    r["step_s"]["rep:dsv41_mixer@shared"] = [0.90e-3] * 3
+    cal = _cal()
+    P._apply_probe_gains(cal, r, _vllm_config())
+    assert set(cal.kind_gain_s) == {"dsv41_mixer@shared"}
+    b = P.Block("dsv41_mixer", 2, 1, 14336, cls="idx")
+    assert P.block_gain_s(b, cal) == pytest.approx(cal.layer_gain_s)
+
+
+@pytest.mark.parametrize(
+    "arch, kinds",
+    [
+        ("GlmMoeDsaForCausalLM", ("dsa_attn@idx", "dsa_attn@shared")),
+        ("DeepseekV41ForCausalLM", ("dsv41_mixer@idx", "dsv41_mixer@shared")),
+    ],
+)
+def test_probe_times_each_cost_class(tmp_path, arch, kinds):
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": [arch]}))
+    assert Q.probe_kinds([str(tmp_path)]) == kinds
+    v = Q.timing_variants(kinds)
+    assert v[-2:] == tuple(f"rep:{k}" for k in kinds)
+    assert Q._variant_env(v[-2], 8)["VLLM_KNAPSACK_PLAN"] == f"{kinds[0]}:0-7"
+    ranks = [
+        {"replicated_classes": {kinds[0]: 1, kinds[1]: 3}},
+        {"replicated_classes": {kinds[0]: 1, kinds[1]: 3}},
+    ]
+    assert Q.replicated_per_kind(ranks, "replicated_classes") == {
+        kinds[0]: 1,
+        kinds[1]: 3,
+    }

@@ -5,6 +5,7 @@ HEAD = '750014c7d0'
 ENTRIES = [{'module': 'vllm.models.deepseek_v41.nvidia.model',
   'file': 'upstream/dsv41_auto/vllm/models/deepseek_v41/nvidia/model.py',
   'symbols': {'_kv_bytes_per_token': None,
+              '_mixer_class': None,
               '_plan_dsv41_mixer_replication': None,
               'DeepseekV4DecoderLayer.__init__': 'bcc319e58bde1778',
               'DeepseekV4DecoderLayer.forward': 'fb74e0c0e0b0fbf2',

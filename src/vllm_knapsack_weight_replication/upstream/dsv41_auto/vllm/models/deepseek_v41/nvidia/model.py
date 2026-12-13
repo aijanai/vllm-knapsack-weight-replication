@@ -258,6 +258,13 @@ def _kv_bytes_per_token(
     return int(total), record + keys
 
 
+def _mixer_class(config, layer_idx: int) -> str:
+    """Planner cost class: "idx" for index sources (their own indexer, whose
+    replicated top-k is also sorted), "shared" for the rest."""
+    sources = getattr(config, "index_source_layer_ids", None) or ()
+    return "idx" if layer_idx in sources else "shared"
+
+
 def _plan_dsv41_mixer_replication(
     vllm_config: VllmConfig, first: "DeepseekV4DecoderLayer", end: int
 ) -> None:
@@ -291,7 +298,13 @@ def _plan_dsv41_mixer_replication(
     ar_bytes = envs.VLLM_KNAPSACK_DECODE_BS * verify * first.hidden_size * itemsize
     tp_replication_planner.plan_blocks(
         [
-            tp_replication_planner.Block("dsv41_mixer", i, shard * (tp - 1), ar_bytes)
+            tp_replication_planner.Block(
+                "dsv41_mixer",
+                i,
+                shard * (tp - 1),
+                ar_bytes,
+                cls=_mixer_class(vllm_config.model_config.hf_config, i),
+            )
             for i in range(start + 1, end)
         ],
         vllm_config,
@@ -474,7 +487,10 @@ class DeepseekV4DecoderLayer(nn.Module):
         # Replicated mixer: attention runs whole on every TP rank, no reduce after it.
         self.layer_idx = extract_layer_index(prefix)
         self.replicate_mixer = should_replicate(
-            "dsv41_mixer", self.layer_idx, envs.VLLM_KNAPSACK_DSV41_MIXER
+            "dsv41_mixer",
+            self.layer_idx,
+            envs.VLLM_KNAPSACK_DSV41_MIXER,
+            _mixer_class(config, self.layer_idx),
         )
         if self.replicate_mixer:
             # Nothing re-syncs ranks after a replicated block: autotune must agree.

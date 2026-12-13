@@ -127,7 +127,13 @@ def _plan_dsa_attn_replication(
     ar_bytes = envs.VLLM_KNAPSACK_DECODE_BS * verify * first.hidden_size * itemsize
     tp_replication_planner.plan_blocks(
         [
-            tp_replication_planner.Block("dsa_attn", i, shard * (tp - 1), ar_bytes)
+            tp_replication_planner.Block(
+                "dsa_attn",
+                i,
+                shard * (tp - 1),
+                ar_bytes,
+                cls="shared" if i in shared_topk else "idx",
+            )
             for i in range(start + 1, end)
         ],
         vllm_config,
@@ -185,7 +191,10 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         self.use_mha = False
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
         self.replicate_attn = should_replicate(
-            "dsa_attn", layer_idx, envs.VLLM_KNAPSACK_DSA_ATTN
+            "dsa_attn",
+            layer_idx,
+            envs.VLLM_KNAPSACK_DSA_ATTN,
+            "shared" if layer_idx in compute_skip_topk_layers(config) else "idx",
         )
         if self.replicate_attn:
             # Nothing re-syncs ranks after a replicated block: autotune must agree.

@@ -58,6 +58,10 @@ PROBE_KINDS: dict[str, tuple[str, ...]] = {
     "NemotronH_Omni_Reasoning_V3": ("nemotronh_attn", "nemotronh_mamba"),
     # One kind: "rep" times it; listed so the VL checkpoint is recognized.
     "MiniMaxM3SparseForConditionalGeneration": ("minimax_attn",),
+    # One kind, two cost classes: layers that build their own sparse indexer
+    # (a replicated one also sorts its top-k) and layers that reuse one.
+    "GlmMoeDsaForCausalLM": ("dsa_attn@idx", "dsa_attn@shared"),
+    "DeepseekV41ForCausalLM": ("dsv41_mixer@idx", "dsv41_mixer@shared"),
 }
 
 # Sub-configs holding the decoder of multimodal checkpoints, in lookup order.
@@ -143,7 +147,10 @@ def record_after_profile(worker, reserve_bytes: int) -> None:
     out = os.environ.get("VLLM_KNAPSACK_PROBE_OUT")
     if not out:
         return
-    from vllm.model_executor.layers.tp_replication_planner import replicated_counts
+    from vllm.model_executor.layers.tp_replication_planner import (
+        replicated_class_counts,
+        replicated_counts,
+    )
 
     model = worker.get_model()
     layers = decoder_layers(model, worker.vllm_config)
@@ -160,6 +167,7 @@ def record_after_profile(worker, reserve_bytes: int) -> None:
                 layer_bytes=layer_bytes,
                 other_weight_bytes=weights - sum(layer_bytes),
                 replicated=replicated_counts(),
+                replicated_classes=replicated_class_counts(),
             ),
             f,
         )
@@ -556,11 +564,12 @@ def run_bench(
     return dict(step_s=per_sample_s("decode"), prefill_s=per_sample_s("prefill"))
 
 
-def replicated_per_kind(ranks: list[dict]) -> dict[str, int]:
-    """Per kind, the most blocks any rank built whole (absent in old records)."""
+def replicated_per_kind(ranks: list[dict], field: str = "replicated") -> dict[str, int]:
+    """Per kind (or per "<kind>@<cls>" with field "replicated_classes"), the most
+    blocks any rank built whole (absent in old records)."""
     out: dict[str, int] = {}
     for r in ranks:
-        for kind, n in (r.get("replicated") or {}).items():
+        for kind, n in (r.get(field) or {}).items():
             out[kind] = max(out.get(kind, 0), n)
     return out
 
@@ -660,6 +669,9 @@ def main(argv: list[str] | None = None) -> str:
         # Blocks the all-replicated server built whole, per kind: gains are
         # per block of them, not per decoder layer.
         replicated=replicated_per_kind(mem["rep"]["ranks"]),
+        replicated_classes=replicated_per_kind(
+            mem["rep"]["ranks"], "replicated_classes"
+        ),
         # Every timed sample of every run; None on headless nodes.
         step_s={
             v: None if a.headless else [t for r in rs for t in r["step_s"]]

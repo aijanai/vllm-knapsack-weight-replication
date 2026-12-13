@@ -63,6 +63,10 @@ class Block:
     # Bytes per context token a decode step reads on top of plain TP without
     # holding them (e.g. index keys read once per head group); never capped.
     read_bytes_per_token: int = 0
+    # Cost class within the kind, for layers of one kind that cost differently
+    # replicated (e.g. "idx": builds its own sparse indexer). The probe times
+    # "<kind>@<cls>" alone when PROBE_KINDS lists it.
+    cls: str = ""
 
 
 @dataclass(frozen=True)
@@ -206,6 +210,8 @@ def block_gain_s(block: Block, cal: Calibration) -> float:
     read. Either way minus the extra KV and state reads (`extra_read_bytes`).
     """
     gain = cal.kind_gain_s.get(block.kind, cal.layer_gain_s)
+    if block.cls:
+        gain = cal.kind_gain_s.get(f"{block.kind}@{block.cls}", gain)
     measured = gain is not None
     if gain is None:
         gain = cal.ar_s[block.ar_bytes] - block.extra_bytes / cal.hbm_bytes_per_s
@@ -407,24 +413,40 @@ def mode() -> str:
     return envs.VLLM_KNAPSACK_PLAN.strip()
 
 
-def should_replicate(kind: str, layer_idx: int, legacy: bool) -> bool:
+def should_replicate(kind: str, layer_idx: int, legacy: bool, cls: str = "") -> bool:
     """Whether layer `layer_idx`'s `kind` block is built whole on every rank.
 
-    `legacy` is the model's own switch, used when no plan is set.
+    `legacy` is the model's own switch, used when no plan is set. `cls` is the
+    layer's cost class (see Block.cls): a plan may name "<kind>@<cls>" alone.
     """
     m = mode()
     if not m:
         return legacy
     if m != "auto" and not _plan:
         _plan.update(parse_spec(m) or {"none": set()})
-    whole = layer_idx in _plan.get(kind, ()) or layer_idx in _plan.get("*", ())
+    whole = (
+        layer_idx in _plan.get(kind, ())
+        or layer_idx in _plan.get("*", ())
+        or (cls != "" and layer_idx in _plan.get(f"{kind}@{cls}", ()))
+    )
     if whole:
         _replicated.add((kind, layer_idx))
+        if cls:
+            _replicated_cls.add((f"{kind}@{cls}", layer_idx))
     return whole
 
 
 # Blocks this process built whole, as the model asked; the probe divides by them.
 _replicated: set[tuple[str, int]] = set()
+_replicated_cls: set[tuple[str, int]] = set()
+
+
+def replicated_class_counts() -> dict[str, int]:
+    """Blocks built whole in this process, per "<kind>@<cls>"."""
+    counts: dict[str, int] = {}
+    for key, _ in _replicated_cls:
+        counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 def replicated_counts() -> dict[str, int]:
@@ -1061,8 +1083,12 @@ def _apply_probe_gains(
     blocks = list(blocks)
 
     counts: dict[str, int] = result.get("replicated") or {}
+    class_counts: dict[str, int] = result.get("replicated_classes") or {}
 
     def kind_layers(kind: str) -> int:
+        if "@" in kind:
+            # 0 when the probe's cut model had no layer of that class.
+            return class_counts.get(kind, 0)
         if counts:
             return counts.get(kind) or layers
         n = sum(1 for b in blocks if b.kind == kind and b.layer_idx < layers)
@@ -1083,6 +1109,8 @@ def _apply_probe_gains(
         for key, rep_times in times.items():
             if key.startswith("rep:") and rep_times is not None:
                 kind = key[4:]
+                if not kind_layers(kind):
+                    continue
                 kind_gains.setdefault(kind, []).append(
                     probe_layer_gain_s(base, rep_times, kind_layers(kind))
                 )
