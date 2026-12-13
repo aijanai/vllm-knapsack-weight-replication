@@ -1213,3 +1213,31 @@ def test_warmup_hook_reports_the_kv_bytes(monkeypatch):
     wrapped = M._check_warmup(lambda kv, *a, **k: 3)
     assert wrapped(SimpleNamespace(bytes_per_block=1000), "cfg", "dev") == 3
     assert seen == [3000]
+
+
+def test_agree_budget_takes_the_smallest(monkeypatch):
+    """Ranks measure their own non-torch memory: 1-64 on one and 1-63 on the other
+    deadlocked GLM-5.3 TP2 at util 0.99. Every rank must plan with the same budget."""
+    import vllm.distributed as dist
+
+    monkeypatch.setattr(
+        dist, "get_tp_group", lambda: SimpleNamespace(world_size=2, cpu_group=None)
+    )
+
+    def gather(out, obj, group=None):
+        out[0], out[1] = int(8.98 * GiB), int(8.85 * GiB)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    assert P.agree_budget(int(8.98 * GiB)) == int(8.85 * GiB)
+    chosen_a, _, _ = P.solve(_blocks(80, 140 * MiB), _cal(), P.agree_budget(9 * GiB))
+    chosen_b, _, _ = P.solve(_blocks(80, 140 * MiB), _cal(), P.agree_budget(1 * GiB))
+    assert chosen_a == chosen_b
+
+
+def test_agree_budget_single_rank(monkeypatch):
+    import vllm.distributed as dist
+
+    monkeypatch.setattr(
+        dist, "get_tp_group", lambda: SimpleNamespace(world_size=1, cpu_group=None)
+    )
+    assert P.agree_budget(5 * GiB) == 5 * GiB

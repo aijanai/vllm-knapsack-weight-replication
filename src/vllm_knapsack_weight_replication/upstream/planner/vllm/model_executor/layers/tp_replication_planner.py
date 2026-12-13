@@ -9,8 +9,9 @@ choice is made at model build time from measurements taken on this machine:
 
 1. Calibrate: time the TP all-reduce at the message sizes a decode step uses (in a
    CUDA graph when possible) and the HBM bandwidth.
-2. Agree: one all_gather_object over the TP group; every rank keeps the slowest
-   all-reduce and the lowest bandwidth seen, so all ranks solve the same problem.
+2. Agree: all_gather_object over the TP group; every rank keeps the slowest
+   all-reduce, the lowest bandwidth and the smallest memory budget seen, so all
+   ranks solve the same problem.
 3. Solve: 0/1 knapsack over the candidate blocks, gain = all-reduce time saved minus
    the extra weight read time, weight = extra bytes per rank, capacity = what is
    left once the TP weights, the KV of VLLM_KNAPSACK_SESSIONS sessions and the
@@ -840,6 +841,7 @@ def plan_blocks(
         )
         - _budget_used
     )
+    budget = agree_budget(budget)
     if grouping is not None or any(
         b.kv_bytes_per_token or b.state_bytes for b in blocks
     ):
@@ -1210,6 +1212,27 @@ def agree(cal: Calibration) -> Calibration:
     gathered: list[Calibration | None] = [None] * group.world_size
     torch.distributed.all_gather_object(gathered, cal, group=group.cpu_group)
     return merge_calibrations(c for c in gathered if c is not None)
+
+
+def agree_budget(budget: int) -> int:
+    """The smallest budget of the TP ranks: each measures its own non-torch memory,
+    and at the edge of the budget a different plan per rank deadlocks the step."""
+    from vllm.distributed import get_tp_group
+
+    group = get_tp_group()
+    if group.world_size == 1:
+        return budget
+    gathered: list[int | None] = [None] * group.world_size
+    torch.distributed.all_gather_object(gathered, int(budget), group=group.cpu_group)
+    budgets = [b for b in gathered if b is not None]
+    agreed = min(budgets)
+    if max(budgets) != agreed:
+        logger.info(
+            "TP replication budget: ranks measured %s GiB; all plan with %.2f GiB.",
+            "/".join(f"{b / 2**30:.2f}" for b in budgets),
+            agreed / 2**30,
+        )
+    return agreed
 
 
 def calibrate(ar_sizes: list[int], iters: int = 50) -> Calibration:
