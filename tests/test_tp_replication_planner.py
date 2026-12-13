@@ -1321,3 +1321,53 @@ def test_probe_times_each_cost_class(tmp_path, arch, kinds):
         kinds[0]: 1,
         kinds[1]: 3,
     }
+
+
+def test_probe_class_within_noise_takes_every_layer_gain(monkeypatch):
+    """GLM-5.3 on a GB300 pair, 0.5.13: an 8-layer probe replicates 4 layers per
+    class; their decode differences sat within the noise, were zeroed, and the
+    plan came out empty (all 77 layers replicated was +5.8%). A class the probe
+    cannot resolve keeps the gain of every layer replicated."""
+    for k in ("VLLM_KNAPSACK_ISL", "VLLM_KNAPSACK_OSL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
+    base = [1.10e-3, 1.12e-3, 1.08e-3, 1.11e-3, 1.09e-3]
+    r = _probe_result(
+        replicated={"dsa_attn": 4},
+        replicated_classes={"dsa_attn@idx": 2, "dsa_attn@shared": 2},
+        step_s={
+            "tp": [1.00e-3] * 5,
+            "tpdet": base,
+            "rep": [0.90e-3] * 5,  # 200 us over 4 layers: 50 us each
+            "rep:dsa_attn@idx": [x - 0.01e-3 for x in base],  # 10 us: noise
+            "rep:dsa_attn@shared": [1.00e-3] * 5,  # 100 us over 2 layers
+        },
+        prefill_s=None,
+    )
+    cal = _cal()
+    P._apply_probe_gains(cal, r, _vllm_config())
+    assert set(cal.kind_gain_s) == {"dsa_attn@shared"}
+    assert cal.kind_gain_s["dsa_attn@shared"] == pytest.approx(50e-6)
+    idx = P.Block("dsa_attn", 2, 1, 14336, cls="idx")
+    assert P.block_gain_s(idx, cal) == pytest.approx(cal.layer_gain_s)
+    assert cal.layer_gain_s == pytest.approx(50e-6)
+
+
+def test_probe_kind_within_noise_still_zeroed(monkeypatch):
+    # Kinds without a class keep the old rule: a gain within the noise is 0.
+    for k in ("VLLM_KNAPSACK_ISL", "VLLM_KNAPSACK_OSL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("VLLM_DETERMINISTIC_SPARSE_TOPK", "0")
+    base = [1.10e-3, 1.12e-3, 1.08e-3, 1.11e-3, 1.09e-3]
+    r = _probe_result(
+        step_s={
+            "tp": [1.00e-3] * 5,
+            "tpdet": base,
+            "rep": [0.90e-3] * 5,
+            "rep:attn": [x - 0.01e-3 for x in base],
+        },
+        prefill_s=None,
+    )
+    cal = _cal()
+    P._apply_probe_gains(cal, r, _vllm_config())
+    assert cal.kind_gain_s == {"attn": 0.0}

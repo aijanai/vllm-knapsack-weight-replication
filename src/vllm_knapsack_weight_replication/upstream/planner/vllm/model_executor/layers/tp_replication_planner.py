@@ -1095,6 +1095,9 @@ def _apply_probe_gains(
         return n or layers
 
     kind_gains: dict[str, list[float]] = {}
+    # Cost classes whose decode difference the probe could not resolve: too few
+    # of their layers in the cut model. They keep the kind's or every layer's gain.
+    unresolved: set[str] = set()
 
     def cost(slow: list[float], fast: list[float]) -> float:
         # A fixed cost is never zeroed as noise: that would favor replication.
@@ -1109,7 +1112,17 @@ def _apply_probe_gains(
         for key, rep_times in times.items():
             if key.startswith("rep:") and rep_times is not None:
                 kind = key[4:]
-                if not kind_layers(kind):
+                if not kind_layers(kind) or kind in unresolved:
+                    continue
+                if "@" in kind and what == "decode step" and _within_noise(base, rep_times):
+                    unresolved.add(kind)
+                    logger.info(
+                        "TP replication probe: %s (%d layers in the probe) is within "
+                        "the noise; its layers take the gain of every layer replicated. "
+                        "A probe with more layers (--layers) can resolve it.",
+                        kind,
+                        kind_layers(kind),
+                    )
                     continue
                 kind_gains.setdefault(kind, []).append(
                     probe_layer_gain_s(base, rep_times, kind_layers(kind))
@@ -1190,6 +1203,27 @@ def _apply_probe_gains(
     )
 
 
+def _diff_noise(tp: list[float], rep: list[float]) -> float:
+    """3 standard errors of the difference of the medians (robust sigmas)."""
+    import math
+    import statistics
+
+    def se(xs: list[float]) -> float:
+        m = statistics.median(xs)
+        mad = statistics.median(abs(x - m) for x in xs)
+        return 1.2533 * 1.4826 * mad / math.sqrt(len(xs))
+
+    return 3 * math.hypot(se(tp), se(rep))
+
+
+def _within_noise(tp: list[float], rep: list[float]) -> bool:
+    """A faster-replicated difference the rounds cannot tell from zero."""
+    import statistics
+
+    diff = statistics.median(tp) - statistics.median(rep)
+    return 0 < diff <= _diff_noise(tp, rep)
+
+
 def probe_layer_gain_s(
     tp: list[float], rep: list[float], layers: int, what: str = ""
 ) -> float:
@@ -1200,16 +1234,10 @@ def probe_layer_gain_s(
     sigmas (1.4826 x median absolute deviation), so one outlier round cannot
     veto a real difference and ten rounds resolve less than one round's spread.
     """
-    import math
     import statistics
 
-    def se(xs: list[float]) -> float:
-        m = statistics.median(xs)
-        mad = statistics.median(abs(x - m) for x in xs)
-        return 1.2533 * 1.4826 * mad / math.sqrt(len(xs))
-
     diff = statistics.median(tp) - statistics.median(rep)
-    noise = 3 * math.hypot(se(tp), se(rep))
+    noise = _diff_noise(tp, rep)
     if 0 < diff <= noise:
         logger.info(
             "TP replication probe: step difference %.1f us is within the noise "
