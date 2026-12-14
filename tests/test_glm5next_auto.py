@@ -119,7 +119,7 @@ def _flash_first_mla(tp_shard_numel: int, hidden: int):
 
 
 @pytest.mark.parametrize("num_spec", [0, 3])
-def test_auto_plan_offers_mla_layers_after_the_first(monkeypatch, num_spec: int):
+def test_auto_plan_offers_every_mla_layer(monkeypatch, num_spec: int):
     from vllm.model_executor.layers import tp_replication_planner as planner
 
     calls = []
@@ -149,8 +149,9 @@ def test_auto_plan_offers_mla_layers_after_the_first(monkeypatch, num_spec: int)
     glm_model._plan_mla_replication(vllm_config, first, 0, 45)
 
     ((blocks, _, kv_bytes, layer_kv_bytes),) = calls
-    # 11 MLA layers (3, 7, ..., 43); layer 3 sizes the others.
-    assert [b.layer_idx for b in blocks] == list(range(7, 45, 4))
+    # 11 MLA layers (3, 7, ..., 43); layer 3 sizes the others and is offered too
+    # (rebuilt whole if the plan takes it).
+    assert [b.layer_idx for b in blocks] == list(range(3, 45, 4))
     assert {b.kind for b in blocks} == {"glm5next_mla"}
     # q_b, kv_b and o_proj shards, 3 more per rank at TP=4.
     assert {b.extra_bytes for b in blocks} == {3 * 100 * 2 * 3}

@@ -134,7 +134,7 @@ def test_kv_bytes_count_attention_per_token_and_gdn_per_request(monkeypatch, gdn
 
 
 @pytest.mark.parametrize("num_spec", [0, 3])
-def test_auto_offers_every_mlp_after_the_first(monkeypatch, gdn_state, num_spec):
+def test_auto_offers_every_mlp_of_the_stage(monkeypatch, gdn_state, num_spec):
     from vllm.model_executor.layers import tp_replication_planner as planner
 
     calls = []
@@ -148,7 +148,7 @@ def test_auto_offers_every_mlp_after_the_first(monkeypatch, gdn_state, num_spec)
     replicate.plan_ffn_replication(cfg, first, 32, 64)
 
     ((blocks, _, kv, layer_kv),) = calls
-    assert [b.layer_idx for b in blocks] == list(range(33, 64))
+    assert [b.layer_idx for b in blocks] == list(range(32, 64))
     assert {b.kind for b in blocks} == {"qwen35_ffn"}
     assert {b.extra_bytes for b in blocks} == {200 * 3}
     itemsize = torch.get_default_dtype().itemsize

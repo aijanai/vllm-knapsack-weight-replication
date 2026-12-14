@@ -93,7 +93,7 @@ def kv_bytes_per_token(vllm_config: Any, start: int, end: int) -> tuple[int, int
 
 
 def plan_ffn_replication(vllm_config: Any, first: Any, start: int, end: int) -> None:
-    """Offer the dense MLPs of PP stage [start, end) after `first` to the planner.
+    """Offer the dense MLPs of PP stage [start, end) to the planner.
 
     `first` is the stage's first layer, built plain TP: its MLP shards give the
     extra bytes of a replicated MLP.
@@ -126,7 +126,7 @@ def plan_ffn_replication(vllm_config: Any, first: Any, start: int, end: int) -> 
     planner.plan_blocks(
         [
             planner.Block("qwen35_ffn", i, shard * (tp - 1), ar_bytes)
-            for i in range(first.layer_idx + 1, end)
+            for i in range(first.layer_idx, end)
         ],
         vllm_config,
         *kv_bytes_per_token(vllm_config, start, end),

@@ -514,7 +514,7 @@ def _kda_state_bytes(vllm_config: VllmConfig) -> int:
 def _plan_mla_replication(
     vllm_config: VllmConfig, first: "Glm5NextDecoderLayer", start: int, end: int
 ) -> None:
-    """Offer the MLA mixers of PP stage [start, end) after `first` to the planner.
+    """Offer the MLA mixers of PP stage [start, end) to the planner.
 
     `first` is the stage's first MLA layer, built plain TP: its head-sharded
     projections give the extra bytes of a replicated mixer. Replication does
@@ -554,7 +554,7 @@ def _plan_mla_replication(
     tp_replication_planner.plan_blocks(
         [
             tp_replication_planner.Block("glm5next_mla", i, shard * (tp - 1), ar_bytes)
-            for i in mla[1:]
+            for i in mla
         ],
         vllm_config,
         mla_bytes * len(mla) + state_bytes,
@@ -1076,15 +1076,22 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         def get_layer(prefix: str):
             layer_idx = int(prefix.rsplit(".", 1)[1])
-            layer = Glm5NextDecoderLayer(
-                vllm_config=vllm_config,
-                config=config,
-                layer_idx=layer_idx,
-                prefix=prefix,
-                topk_indices_buffer=topk_indices_buffer,
-            )
+
+            def build() -> Glm5NextDecoderLayer:
+                return Glm5NextDecoderLayer(
+                    vllm_config=vllm_config,
+                    config=config,
+                    layer_idx=layer_idx,
+                    prefix=prefix,
+                    topk_indices_buffer=topk_indices_buffer,
+                )
+
+            layer = build()
             if layer_idx == first_mla:
                 _plan_mla_replication(vllm_config, layer, stage_start, stage_end)
+                layer = tp_replication_planner.rebuild_first_if_planned(
+                    vllm_config, layer, "glm5next_mla", prefix, build
+                )
             return layer
 
         self.start_layer, self.end_layer, self.layers = make_layers(

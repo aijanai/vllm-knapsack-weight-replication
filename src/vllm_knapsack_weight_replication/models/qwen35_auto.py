@@ -55,6 +55,18 @@ def _plan_after_first_layer(original):
         )
         if self.layer_idx == start:
             qwen3_5_replicate.plan_ffn_replication(vllm_config, self, start, end)
+            prefix = kwargs.get("prefix") or (args[1] if len(args) > 1 else "")
+            if prefix:
+                from vllm.model_executor.layers import tp_replication_planner
+
+                # Planned whole: build this layer again, its MLP replicated.
+                tp_replication_planner.rebuild_first_if_planned(
+                    vllm_config,
+                    self,
+                    "qwen35_ffn",
+                    prefix,
+                    lambda: original(self, vllm_config, *args, **kwargs),
+                )
 
     return __init__
 
