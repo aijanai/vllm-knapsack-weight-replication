@@ -134,7 +134,7 @@ def _plan_dsa_attn_replication(
                 ar_bytes,
                 cls="shared" if i in shared_topk else "idx",
             )
-            for i in range(start + 1, end)
+            for i in range(start, end)
         ],
         vllm_config,
         mla * (end - start)
@@ -364,14 +364,25 @@ class DeepseekV32Model(torch.nn.Module):
         )
 
         def build_layer(prefix: str) -> DeepseekV32DecoderLayer:
-            layer = DeepseekV32DecoderLayer(
-                vllm_config=vllm_config,
-                prefix=prefix,
-                topk_indices_buffer=self.topk_indices_buffer,
-                index_group_builder=index_group_builder,
-            )
+            def build() -> DeepseekV32DecoderLayer:
+                return DeepseekV32DecoderLayer(
+                    vllm_config=vllm_config,
+                    prefix=prefix,
+                    topk_indices_buffer=self.topk_indices_buffer,
+                    index_group_builder=index_group_builder,
+                )
+
+            def rebuild() -> DeepseekV32DecoderLayer:
+                # The plain-TP first layer opened the stage's first index group.
+                index_group_builder.current_group = None
+                return build()
+
+            layer = build()
             if layer.layer_idx == stage_start:
                 _plan_dsa_attn_replication(vllm_config, layer, stage_end)
+                layer = tp_replication_planner.rebuild_first_if_planned(
+                    vllm_config, layer, "dsa_attn", prefix, rebuild
+                )
             return layer
 
         self.start_layer, self.end_layer, self.layers = make_layers(

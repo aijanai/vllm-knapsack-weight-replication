@@ -1371,3 +1371,82 @@ def test_probe_kind_within_noise_still_zeroed(monkeypatch):
     cal = _cal()
     P._apply_probe_gains(cal, r, _vllm_config())
     assert cal.kind_gain_s == {"attn": 0.0}
+
+
+def test_rebuild_first_layer_when_planned(plan_env, monkeypatch):
+    """The first layer of a stage is built plain TP to size the others; when the
+    plan replicates it, it is built again under the same names (DeepSeek-V4.1
+    auto left layer 0 sharded: 1,062 vs 1,090 tok/s for the explicit 0-39)."""
+    plan_env("auto")
+    monkeypatch.setattr(P, "_plan", {"dsv41_mixer": {0, 1, 2}})
+    cc = SimpleNamespace(
+        static_forward_context={
+            "model.layers.0.attn": 1,
+            "model.layers.0.attn.indexer.k_cache": 2,
+            "model.layers.00.attn": 3,
+            "model.layers.1.attn": 4,
+        },
+        static_all_moe_layers=[
+            "model.layers.0.ffn.experts",
+            "model.layers.1.ffn.experts",
+        ],
+    )
+    cfg = SimpleNamespace(compilation_config=cc)
+    old = SimpleNamespace(layer_idx=0)
+    new = P.rebuild_first_if_planned(
+        cfg, old, "dsv41_mixer", "model.layers.0", lambda: "rebuilt"
+    )
+    assert new == "rebuilt"
+    assert set(cc.static_forward_context) == {
+        "model.layers.00.attn",
+        "model.layers.1.attn",
+    }
+    assert cc.static_all_moe_layers == ["model.layers.1.ffn.experts"]
+
+
+def test_first_layer_kept_when_not_planned(plan_env, monkeypatch):
+    plan_env("auto")
+    monkeypatch.setattr(P, "_plan", {"dsv41_mixer": {1, 2}})
+    cc = SimpleNamespace(
+        static_forward_context={"model.layers.0.attn": 1}, static_all_moe_layers=[]
+    )
+    layer = SimpleNamespace(layer_idx=0)
+    cfg = SimpleNamespace(compilation_config=cc)
+    assert (
+        P.rebuild_first_if_planned(cfg, layer, "dsv41_mixer", "model.layers.0", None)
+        is layer
+    )
+    plan_env("dsv41_mixer:0-3")  # explicit plans decide at construction
+    monkeypatch.setattr(P, "_plan", {"dsv41_mixer": {0}})
+    assert (
+        P.rebuild_first_if_planned(cfg, layer, "dsv41_mixer", "model.layers.0", None)
+        is layer
+    )
+    assert cc.static_forward_context == {"model.layers.0.attn": 1}
+
+
+def test_probe_result_matches_the_checkpoint_not_the_path(tmp_path):
+    """GLM-5.3 on a GB300 pair: probed at /models/glm53-nvfp4, served at /model,
+    same checkpoint; the result was ignored and the plan modeled."""
+    cfg = '{"architectures": ["GlmMoeDsaForCausalLM"], "num_hidden_layers": 78}'
+    probe_dir, serve_dir, other = (tmp_path / d for d in ("probe", "serve", "other"))
+    for d in (probe_dir, serve_dir, other):
+        d.mkdir()
+    (probe_dir / "config.json").write_text(cfg)
+    (serve_dir / "config.json").write_text(cfg)
+    (other / "config.json").write_text(cfg.replace("78", "79"))
+
+    def fields(path):
+        mc = SimpleNamespace(model=str(path), hf_config=None)
+        return Q.config_fields(_vllm_config(model_config=mc))
+
+    taken = fields(probe_dir)
+    assert taken["model"] != fields(serve_dir)["model"]
+    assert Q.fields_match(taken, fields(serve_dir))
+    assert not Q.fields_match(taken, fields(other))
+    changed = dict(fields(serve_dir), max_num_seqs=1)
+    assert not Q.fields_match(taken, changed)
+    # A result written before the checkpoint field matches on the path only.
+    old = {k: v for k, v in taken.items() if k != "checkpoint"}
+    assert Q.fields_match(old, fields(probe_dir))
+    assert not Q.fields_match(old, fields(serve_dir))

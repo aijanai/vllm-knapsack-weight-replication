@@ -305,7 +305,7 @@ def _plan_dsv41_mixer_replication(
                 ar_bytes,
                 cls=_mixer_class(vllm_config.model_config.hf_config, i),
             )
-            for i in range(start + 1, end)
+            for i in range(start, end)
         ],
         vllm_config,
         *_kv_bytes_per_token(first, vllm_config, end),
@@ -1132,20 +1132,26 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         )
 
         def build_layer(prefix: str) -> DeepseekV4DecoderLayer:
-            layer = DeepseekV4DecoderLayer(
-                vllm_config,
-                prefix=prefix,
-                topk_indices_buffer=self.topk_indices_buffer,
-                aux_stream_list=aux_stream_list,
-                candidate_block_buffer=self.candidate_block_buffer,
-                engram_layout=self.engram_layout,
-                engram_prefetch_stream=engram_prefetch_stream,
-                run_gemm_rs=self.run_gemm_rs,
-                mhc_stream=mhc_stream,
-                fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
-            )
+            def build() -> DeepseekV4DecoderLayer:
+                return DeepseekV4DecoderLayer(
+                    vllm_config,
+                    prefix=prefix,
+                    topk_indices_buffer=self.topk_indices_buffer,
+                    aux_stream_list=aux_stream_list,
+                    candidate_block_buffer=self.candidate_block_buffer,
+                    engram_layout=self.engram_layout,
+                    engram_prefetch_stream=engram_prefetch_stream,
+                    run_gemm_rs=self.run_gemm_rs,
+                    mhc_stream=mhc_stream,
+                    fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                )
+
+            layer = build()
             if layer.layer_idx == stage_start:
                 _plan_dsv41_mixer_replication(vllm_config, layer, stage_end)
+                layer = tp_replication_planner.rebuild_first_if_planned(
+                    vllm_config, layer, "dsv41_mixer", prefix, build
+                )
             return layer
 
         self.start_layer, self.end_layer, self.layers = make_layers(

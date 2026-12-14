@@ -127,11 +127,22 @@ def default_result_path(serve_args: list[str]) -> str:
     return os.path.join(envs.VLLM_CACHE_ROOT, "tp_replication", f"{digest}.json")
 
 
+def checkpoint_id(model_config) -> str:
+    """The checkpoint, wherever it is mounted: its config.json's hash, else the
+    model name and revision."""
+    try:
+        with open(os.path.join(str(model_config.model), "config.json"), "rb") as f:
+            return "config.json sha256:" + hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return f"{model_config.model}@{getattr(model_config, 'revision', None)}"
+
+
 def config_fields(vllm_config) -> dict:
     """Settings a probe result must match to be reused (layers and weights aside)."""
     mc, pc = vllm_config.model_config, vllm_config.parallel_config
     return dict(
         model=str(mc.model),
+        checkpoint=checkpoint_id(mc),
         tp=pc.tensor_parallel_size,
         pp=pc.pipeline_parallel_size,
         max_num_batched_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
@@ -189,6 +200,23 @@ def decoder_layers(model, vllm_config):
     return next((m for m in lists if len(m) == n), lists[0] if lists else [])
 
 
+def fields_match(taken: dict | None, now: dict) -> bool:
+    """A result matches with the same settings; the same checkpoint at another
+    path (e.g. /model in the server, /models/x in the probe) matches too.
+    Results from before the checkpoint field match on the path."""
+    if not taken:
+        return False
+    if "checkpoint" not in taken:
+        return taken == {k: v for k, v in now.items() if k != "checkpoint"}
+    if taken.get("checkpoint") != now.get("checkpoint"):
+        return False
+
+    def rest(d: dict) -> dict:
+        return {k: v for k, v in d.items() if k != "model"}
+
+    return rest(taken) == rest(now)
+
+
 def load_result(vllm_config) -> dict | None:
     """The probe result named by VLLM_KNAPSACK_PROBE_RESULT, if it matches."""
     path = envs.VLLM_KNAPSACK_PROBE_RESULT
@@ -204,7 +232,7 @@ def load_result(vllm_config) -> dict | None:
             "first (README, 'Probe on several nodes'), or unset the variable to "
             "plan from the cost model."
         ) from e
-    if result.get("fields") != config_fields(vllm_config):
+    if not fields_match(result.get("fields"), config_fields(vllm_config)):
         logger.warning(
             "TP replication probe result %s was taken with %s, this server runs %s; "
             "ignored.",

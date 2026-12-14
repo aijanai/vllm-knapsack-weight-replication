@@ -28,8 +28,9 @@ import math
 import re
 import statistics
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 
@@ -434,6 +435,26 @@ def should_replicate(kind: str, layer_idx: int, legacy: bool, cls: str = "") -> 
         if cls:
             _replicated_cls.add((f"{kind}@{cls}", layer_idx))
     return whole
+
+
+def rebuild_first_if_planned(
+    vllm_config, layer, kind: str, prefix: str, build: Callable[[], Any]
+):
+    """Under "auto" a stage's first layer is built plain TP to size the others'
+    blocks; if the plan replicates it, build it again whole. Its registrations
+    (forward context, MoE layer list) are dropped first so the names stay unique."""
+    if mode() != "auto" or layer.layer_idx not in _plan.get(kind, ()):
+        return layer
+    cc = vllm_config.compilation_config
+
+    def ours(name: str) -> bool:
+        return name == prefix or name.startswith(prefix + ".")
+
+    for name in [k for k in cc.static_forward_context if ours(k)]:
+        del cc.static_forward_context[name]
+    cc.static_all_moe_layers[:] = [k for k in cc.static_all_moe_layers if not ours(k)]
+    del layer
+    return build()
 
 
 # Blocks this process built whole, as the model asked; the probe divides by them.
