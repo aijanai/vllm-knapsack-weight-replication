@@ -948,6 +948,15 @@ def plan_blocks(
     )
 
 
+def _device_weight_bytes(model) -> int:
+    """Bytes of the model's parameters and buffers that occupy device memory.
+
+    Host tensors (e.g. DSV4.1 engram tables with cpu_offload) take no HBM.
+    """
+    tensors = list(model.parameters()) + list(model.buffers())
+    return sum(t.numel() * t.element_size() for t in tensors if t.device.type != "cpu")
+
+
 def check_after_create(model, vllm_config) -> None:
     """Refuse an explicit layer list that cannot fit, before any weight loads.
 
@@ -960,8 +969,7 @@ def check_after_create(model, vllm_config) -> None:
         return
     if vllm_config.parallel_config.tensor_parallel_size == 1:
         return
-    weights = sum(t.numel() * t.element_size() for t in model.parameters())
-    weights += sum(t.numel() * t.element_size() for t in model.buffers())
+    weights = _device_weight_bytes(model)
     margin = max(WEIGHT_MARGIN_MIN_GIB * 2**30, WEIGHT_MARGIN_FRAC * weights)
     mbt = vllm_config.scheduler_config.max_num_batched_tokens
     act = (ACT_FIXED_GIB + ACT_PER_KTOK_GIB * mbt / 1024) * 2**30
@@ -998,8 +1006,7 @@ def check_after_load(model) -> None:
     """Warn if the loaded weights exceed what the plan's budget assumed."""
     if "tp_weight_bytes" not in _assumed:
         return
-    loaded = sum(t.numel() * t.element_size() for t in model.parameters())
-    loaded += sum(t.numel() * t.element_size() for t in model.buffers())
+    loaded = _device_weight_bytes(model)
     assumed = _assumed["tp_weight_bytes"] + _assumed.get("replicated_weight_bytes", 0)
     over = loaded - assumed
     tolerance = max(_assumed.get("weight_margin", 0), 2**28)

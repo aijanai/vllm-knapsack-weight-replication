@@ -1029,6 +1029,20 @@ def test_explicit_plan_that_fits_and_other_modes_pass(plan_env, monkeypatch, h10
     P.check_after_create(_built(73.6), _created_config())
 
 
+def test_host_offloaded_tables_do_not_count_against_the_gpu(
+    plan_env, monkeypatch, h100
+):
+    """DSV4.1-1214 with engram cpu_offload: the host tables take no HBM."""
+    plan_env("dsv41_mixer:0-60")
+    monkeypatch.setattr(P, "_replicated", {("dsv41_mixer", i) for i in range(40)})
+    m = _built(57.1)
+    # 1-byte CPU tensor standing in for a table far larger than the GPU.
+    m.engram = torch.nn.Parameter(
+        torch.empty(1, dtype=torch.uint8).expand(int(500 * GiB)), requires_grad=False
+    )
+    P.check_after_create(m, _created_config())
+
+
 def test_layer_overrides_cut_a_flattened_text_config(tmp_path):
     # DeepSeek-V4.1: config.json nests the decoder in text_config, but vLLM's
     # DeepseekV41Config flattens it, so a nested override would replace it.
