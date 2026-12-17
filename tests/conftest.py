@@ -22,6 +22,7 @@ from vllm_knapsack_weight_replication.models import (
     ergo,
     glm5next,
     glm5next_auto,
+    inkling2,
     minimax_m3_auto,
     muse_spark,
     nemotron_h,
@@ -53,6 +54,7 @@ _MODEL_PATCHES = {
     "qwen35_auto": qwen35_auto,
     "muse_spark": muse_spark,
     "ergo": ergo,
+    "inkling2": inkling2,
     # Qwen4Exp and Nemotron-H patch the same Platform helpers; Nemotron-H's tests
     # check them, so its version goes last.
     "qwen4exp": qwen4exp,
@@ -85,6 +87,7 @@ _NEEDS = {
     "test_qwen35_auto.py": ("qwen3_5", "qwen35_auto"),
     "test_muse_spark_replicate_attn.py": ("muse_spark",),
     "test_ergo_replicate_attn.py": ("ergo",),
+    "test_inkling2_replicate_attn.py": ("inkling2",),
     "test_nemotron_h_replicate_mixer.py": ("nemotron_h",),
     "test_nemotronh_auto.py": ("nemotron_h", "nemotronh_auto"),
     "test_nemotron_h_head_groups_gpu.py": ("nemotron_h", "nemotronh_auto"),

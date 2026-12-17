@@ -53,6 +53,9 @@ FLAGS: dict[str, Callable[[], Any]] = {
     # Ergo (amazon-fmr-ergo image only) keeps every attention layer whole on each
     # TP rank; MoE/MLP stay tensor-parallel. No upstream pull request.
     "VLLM_KNAPSACK_ERGO_ATTN": _flag("VLLM_KNAPSACK_ERGO_ATTN"),
+    # Inkling 2 (vLLM 0.35.0) keeps every attention layer whole on each TP rank;
+    # the MoE stays expert-parallel. No upstream pull request.
+    "VLLM_KNAPSACK_INKLING2_ATTN": _flag("VLLM_KNAPSACK_INKLING2_ATTN"),
     # vllm-project/vllm#66872: Nemotron-H keeps every mixer (Mamba2, attention) whole.
     # Under VLLM_KNAPSACK_PLAN it keeps only the Mamba2 mixers; attention follows
     # the plan.
