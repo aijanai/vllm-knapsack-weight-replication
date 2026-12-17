@@ -50,6 +50,9 @@ FLAGS: dict[str, Callable[[], Any]] = {
     "VLLM_KNAPSACK_QWEN4EXP_MIXER": _flag("VLLM_KNAPSACK_QWEN4EXP_MIXER"),
     # vllm-project/vllm#66871: Muse Spark keeps every attention layer whole.
     "VLLM_KNAPSACK_MUSE_SPARK_ATTN": _flag("VLLM_KNAPSACK_MUSE_SPARK_ATTN"),
+    # Ergo (amazon-fmr-ergo image only) keeps every attention layer whole on each
+    # TP rank; MoE/MLP stay tensor-parallel. No upstream pull request.
+    "VLLM_KNAPSACK_ERGO_ATTN": _flag("VLLM_KNAPSACK_ERGO_ATTN"),
     # vllm-project/vllm#66872: Nemotron-H keeps every mixer (Mamba2, attention) whole.
     # Under VLLM_KNAPSACK_PLAN it keeps only the Mamba2 mixers; attention follows
     # the plan.

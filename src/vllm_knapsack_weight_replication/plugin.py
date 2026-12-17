@@ -67,6 +67,7 @@ _FEATURES = (
         "envs:VLLM_KNAPSACK_NEMOTRON_H_MIXER",
         "models.nemotron_h",
     ),
+    ("VLLM_KNAPSACK_ERGO_ATTN", "envs:VLLM_KNAPSACK_ERGO_ATTN", "models.ergo"),
     # The online planner (per-layer plans); not an upstream pull request.
     # models.planner serves the one planner copy, so it goes first.
     (
@@ -121,6 +122,7 @@ _NEEDS = {
     "VLLM_KNAPSACK_QWEN4EXP_MIXER": ("autotune_patch", "topk_patch"),
     "VLLM_KNAPSACK_MUSE_SPARK_ATTN": ("autotune_patch",),
     "VLLM_KNAPSACK_NEMOTRON_H_MIXER": ("autotune_patch",),
+    "VLLM_KNAPSACK_ERGO_ATTN": ("autotune_patch",),
     # Its model code extends the DSA, DeepSeek-V4.1, GLM-5.x-Next, Qwen3.5 and
     # Nemotron-H PRs' (minimax_m3_auto carries the MiniMax-M3 PR itself).
     "VLLM_KNAPSACK_PLAN": (

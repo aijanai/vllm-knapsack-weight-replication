@@ -40,6 +40,7 @@ On NVLink-connected GPUs inside one node the all-reduce is cheap and replication
 | `VLLM_KNAPSACK_QWEN4EXP_MIXER` | vllm-project/vllm#66870: Qwen4Exp keeps every GDN and QSA mixer whole | ported |
 | `VLLM_KNAPSACK_MUSE_SPARK_ATTN` | vllm-project/vllm#66871: Muse Spark keeps every attention layer whole | ported |
 | `VLLM_KNAPSACK_NEMOTRON_H_MIXER` | vllm-project/vllm#66872: Nemotron-H keeps every Mamba2 and attention mixer whole | ported |
+| `VLLM_KNAPSACK_ERGO_ATTN` | No pull request (Ergo ships only in the `vllm/vllm-openai:amazon-fmr-ergo` image): Ergo keeps every attention layer whole | ported onto that image |
 | `VLLM_KNAPSACK_PLAN` | Online planner (this package, not a pull request): per-layer plans, picked at startup from a probe and a memory budget | DSA models, DeepSeek-V4.1, GLM-5.x-Next MLA, dense Qwen3.5 MLP, MiniMax-M3 attention, Nemotron-H attention and Mamba2 (per layer) |
 
 A replication switch installs what it needs underneath: the synced autotune for every model, and the canonical top-k for the sparse-attention models. Without them the ranks of a replicated block drift apart in the last bits, and nothing re-syncs them.
@@ -64,6 +65,7 @@ All switches are environment variables read when vLLM starts. Write booleans as 
 | `VLLM_KNAPSACK_QWEN4EXP_MIXER` | `0`/`1` (`0`) | Qwen4Exp: every GDN and QSA mixer whole on each rank. |
 | `VLLM_KNAPSACK_MUSE_SPARK_ATTN` | `0`/`1` (`0`) | Muse Spark: every attention layer whole on each rank. |
 | `VLLM_KNAPSACK_NEMOTRON_H_MIXER` | `0`/`1` (`0`) | Nemotron-H: every Mamba2 and attention mixer whole on each rank. Under `VLLM_KNAPSACK_PLAN` (other than `none`) it means every non-MTP layer through the head-group split, and `auto` is not planned (a warning says so). |
+| `VLLM_KNAPSACK_ERGO_ATTN` | `0`/`1` (`0`) | Ergo (`vllm/vllm-openai:amazon-fmr-ergo` image only): every attention layer whole on each rank; MoE and MLP stay tensor-parallel. Not planned by `VLLM_KNAPSACK_PLAN`. |
 | `VLLM_KNAPSACK_PLAN` | unset, `auto`, `none` or a layer list (unset) | Online planner. Unset: the per-model switches above apply. `auto`: the planner picks the layers. `none`: replicate nothing. A list is `kind:ranges` parts joined by `;`, ranges like `0-3,7`, kinds `dsa_attn`, `dsv41_mixer`, `glm5next_mla`, `qwen35_ffn`, `minimax_attn`, `nemotronh_attn`, `nemotronh_mamba` or `*` (any), e.g. `dsa_attn:0-77`; the 0.5.2 MiniMax-M3 spelling `minimax_m3_attn:all` still means every attention layer. |
 | `VLLM_KNAPSACK_PROBE` | `0`/`1` (`0`) | `vllm serve` runs the probe first (single node) unless a result for the same arguments exists. |
 | `VLLM_KNAPSACK_PROBE_RESULT` | path (empty) | Probe result JSON that `auto` reads. Empty with the probe on: `$VLLM_CACHE_ROOT/tp_replication/<hash of the serve arguments>.json`. Without a result `auto` estimates activations and models the gains instead of measuring them; a result taken with other server settings is ignored with a warning, and a path that cannot be read stops the start. The checkpoint is matched by the hash of its `config.json`, not by its path, so a probe can mount it elsewhere than the server (results written before 0.5.15 still match on the path). |
@@ -152,9 +154,12 @@ What has run with the plugin installed, per model family and GPU, and on which v
 | MiniMax-M3 (MiniMax-M3.1-Flash) | ✓ 0.35.0, TP8 with `--moe-backend marlin --linear-backend marlin` (below): every layer, `auto` | ✓ 0.35.0, TP8: `auto`; every layer does not fit in 48 GB | ✓ main 94e09ea83c, TP4/TP8 over RoCE | ✓ 0.35.0, TP2 across nodes: every layer, `auto` |
 | Nemotron-H (Nemotron-3-Super-120B-A12B NVFP4) | ✓ 0.35.0: switch (every mixer), `auto` | ✓ 0.35.0: switch (every mixer), `auto` | – | ✓ 0.35.0, TP2 across nodes: switch (every mixer), `auto` |
 | Qwen4Exp (Qwen3.8-Flash-Next NVFP4) | ✓ 0.35.0: switch (every mixer) | ✓ 0.35.0: switch (every mixer) | – | ✓ 0.35.0, TP2 across nodes: switch (every mixer) |
-| Muse Spark (Muse-Spark-Open-816B-A42B NVFP4) | does not fit on 8x 80 GB, plain TP included | – | – | does not fit on 2 GPUs (533 GB of weights) |
+| Ergo (Ergo MXFP4, `amazon-fmr-ergo` image) | – | – | – | ✓ TP2 across nodes: switch (every attention layer), with 100 GiB/GPU of experts offloaded to host memory (`--cpu-offload-gb`); slower than plain TP there (below) |
+| Muse Spark (Muse-Spark-Open-816B-A42B NVFP4) | does not fit on 8x 80 GB, plain TP included | – | – | ✓ 0.35.0, TP2 across nodes: switch (every attention layer); fits only with a 9 GiB KV cache and CUDA graphs up to 32, and gains nothing at 1 request (101.0 vs 100.4 tok/s per user) |
 
 "Served" means also measured end to end with a client at 1 to 32 concurrent requests. On NVLink, replication only adds weight reads (the all-reduce is already cheap): replicating every layer served 15% (GLM-5.3-Flash) to 36-44% (Qwen3.8-27B) fewer tokens per second than plain TP4 on H100, and `auto` chose no layers and matched plain TP. Replication pays off on slow links (PCIe, Ethernet between nodes); see the RFC.
+
+On Ergo across two GB300 Stations the replicated attention (+13 GiB per GPU) comes out of the KV cache while 100 GiB per GPU of experts already stream from host memory, which dominates the step: 48.4 vs 49.3 tok/s per user at 1 request, 113.7 vs 119.4 tok/s at 16 (one start against the median of three). The switch is for setups where the experts fit in GPU memory (TP4 and up).
 
 ### Where it has run
 
