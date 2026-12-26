@@ -14,6 +14,7 @@ import os
 from typing import Any
 
 from vllm_knapsack_weight_replication import (
+    _defaults,
     _patching,
     _served,
     _transplant,
@@ -171,3 +172,5 @@ def apply() -> None:
             "vllm.model_executor.model_loader.base_loader", _wrap_loader
         )
         _transplant.after_import("vllm.entrypoints.cli.serve", _wrap_serve)
+        # Under the default plan (no VLLM_KNAPSACK_* set): its guards.
+        _transplant.after_import(_PLANNER, _defaults.wrap_planner)

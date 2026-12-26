@@ -225,9 +225,12 @@ class _Finder:
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname in self.serve:
-            return importlib.util.spec_from_file_location(
+            spec = importlib.util.spec_from_file_location(
                 fullname, self.serve[fullname]
             )
+            if spec is not None and fullname in self.after:
+                spec.loader = _Loader(spec.loader, self.after[fullname])
+            return spec
         if fullname not in self.after:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)

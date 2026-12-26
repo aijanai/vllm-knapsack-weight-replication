@@ -28,9 +28,76 @@ def fresh(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_no_switch_no_patch(fresh):
+    """VLLM_KNAPSACK_PLAN set but empty: the switches only, as before 0.6.0."""
     plugin.register()
     assert fresh == []
     assert not plugin._applied
+
+
+@pytest.mark.parametrize("plan", ["none", "NONE "])
+def test_plan_none_turns_the_plugin_off(fresh, monkeypatch, plan):
+    monkeypatch.setenv("VLLM_KNAPSACK_PLAN", plan)
+    plugin.register()
+    assert fresh == []
+    assert not plugin._applied
+
+
+def test_nothing_set_plans_by_default(fresh, monkeypatch):
+    from vllm_knapsack_weight_replication import _envs
+
+    monkeypatch.delenv("VLLM_KNAPSACK_PLAN", raising=False)
+    for name in _envs.SWITCHES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(plugin, "_ships", lambda module: False)
+    assert _envs.default_plan() and _envs.get("VLLM_KNAPSACK_PLAN") == "auto"
+    plugin.register()
+    assert "vllm_knapsack_weight_replication.models.planner" in fresh
+
+
+def test_a_switch_keeps_the_pre_0_6_behaviour(fresh, monkeypatch):
+    from vllm_knapsack_weight_replication import _envs
+
+    monkeypatch.delenv("VLLM_KNAPSACK_PLAN", raising=False)
+    monkeypatch.setenv("VLLM_KNAPSACK_DSV41_MIXER", "1")
+    assert not _envs.default_plan() and _envs.get("VLLM_KNAPSACK_PLAN") == ""
+
+
+def test_default_plan_survives_an_unsupported_vllm(fresh, monkeypatch):
+    """Nobody asked for replication: a base patch that does not fit stops the
+    plugin with a warning instead of the server."""
+    from vllm_knapsack_weight_replication import _envs
+
+    monkeypatch.delenv("VLLM_KNAPSACK_PLAN", raising=False)
+    for name in _envs.SWITCHES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(plugin, "_ships", lambda module: False)
+
+    def fake_import(name):
+        def apply():
+            if name.endswith("topk_patch"):
+                raise _patching.HookPointMissing("topk hook moved")
+            fresh.append(name)
+
+        return type("M", (), {"apply": staticmethod(apply)})
+
+    monkeypatch.setattr(plugin, "_import", fake_import)
+    plugin.register()
+    assert fresh == ["vllm_knapsack_weight_replication.autotune_patch"]
+
+
+def test_explicit_plan_still_fails_on_an_unsupported_vllm(fresh, monkeypatch):
+    monkeypatch.setenv("VLLM_KNAPSACK_PLAN", "auto")
+    monkeypatch.setattr(plugin, "_ships", lambda module: False)
+
+    def fake_import(name):
+        def apply():
+            raise _patching.HookPointMissing("hook moved")
+
+        return type("M", (), {"apply": staticmethod(apply)})
+
+    monkeypatch.setattr(plugin, "_import", fake_import)
+    with pytest.raises(_patching.HookPointMissing):
+        plugin.register()
 
 
 def test_replication_switch_brings_its_base(fresh, monkeypatch):

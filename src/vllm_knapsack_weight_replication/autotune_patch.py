@@ -11,7 +11,6 @@ Under VLLM_KNAPSACK_PLAN the switch is deferred to `after_plan()`.
 """
 
 import functools
-import os
 import sys
 from typing import Any
 
@@ -54,7 +53,7 @@ def apply() -> None:
 
 
 def _planned() -> bool:
-    return bool(os.getenv("VLLM_KNAPSACK_PLAN", "").strip())
+    return bool(_envs.get("VLLM_KNAPSACK_PLAN"))
 
 
 def after_plan() -> None:

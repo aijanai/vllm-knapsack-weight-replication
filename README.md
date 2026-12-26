@@ -8,11 +8,10 @@ This package carries the code of the vLLM pull requests as a vLLM general plugin
 
 ```bash
 pip install vllm-knapsack-weight-replication          # inside the vLLM environment or image
-export VLLM_KNAPSACK_QWEN3_5_FFN=1                     # pick a replication switch (table below)
-vllm serve Qwen/Qwen3.5-27B --tensor-parallel-size 4   # unchanged command
+vllm serve <model> --tensor-parallel-size 2            # unchanged command
 ```
 
-With no switch set the plugin does nothing.
+Since 0.6.0 installing the package turns replication on: with no `VLLM_KNAPSACK_*` variable set, the plugin plans as with `VLLM_KNAPSACK_PLAN=auto` (see [Default plan](#default-plan)). `VLLM_KNAPSACK_PLAN=none` turns it off. Setting a per-model switch (e.g. `VLLM_KNAPSACK_QWEN3_5_FFN=1`) or any `VLLM_KNAPSACK_PLAN` value, even empty, keeps the behaviour of 0.5.x, where the plugin did nothing without a switch.
 
 Formerly `vllm-tp-replication`: the module is now `vllm_knapsack_weight_replication`, and the replication switches and planner knobs moved from `VLLM_TP_REPLICATION_*` and `VLLM_<MODEL>_REPLICATE_*` to `VLLM_KNAPSACK_*`, the same names as in the pull requests. `VLLM_TRITON_SYNC_AUTOTUNE_TP` and `VLLM_DETERMINISTIC_SPARSE_TOPK` keep their names.
 
@@ -68,7 +67,7 @@ All switches are environment variables read when vLLM starts. Write booleans as 
 | `VLLM_KNAPSACK_NEMOTRON_H_MIXER` | `0`/`1` (`0`) | Nemotron-H: every Mamba2 and attention mixer whole on each rank. Under `VLLM_KNAPSACK_PLAN` (other than `none`) it means every non-MTP layer through the head-group split, and `auto` is not planned (a warning says so). |
 | `VLLM_KNAPSACK_ERGO_ATTN` | `0`/`1` (`0`) | Ergo (`vllm/vllm-openai:amazon-fmr-ergo` image only): every attention layer whole on each rank; MoE and MLP stay tensor-parallel. Not planned by `VLLM_KNAPSACK_PLAN`. |
 | `VLLM_KNAPSACK_INKLING2_ATTN` | `0`/`1` (`0`) | Inkling 2 (vLLM 0.35.0): every attention layer whole on each rank, with its K/V short convs and conv-state heads; the routed experts stay expert-parallel over the TP group and the DSpark draft stays tensor-parallel. Not with LoRA, KV transfer or context parallel. Not planned by `VLLM_KNAPSACK_PLAN`. |
-| `VLLM_KNAPSACK_PLAN` | unset, `auto`, `none` or a layer list (unset) | Online planner. Unset: the per-model switches above apply. `auto`: the planner picks the layers. `none`: replicate nothing. A list is `kind:ranges` parts joined by `;`, ranges like `0-3,7`, kinds `dsa_attn`, `dsv41_mixer`, `glm5next_mla`, `qwen35_ffn`, `minimax_attn`, `nemotronh_attn`, `nemotronh_mamba` or `*` (any), e.g. `dsa_attn:0-77`; the 0.5.2 MiniMax-M3 spelling `minimax_m3_attn:all` still means every attention layer. |
+| `VLLM_KNAPSACK_PLAN` | unset, `auto`, `none` or a layer list (unset) | Online planner. Unset: the [default plan](#default-plan) if no switch above is set, else the switches apply (set but empty: the switches, as before 0.6.0). `none`: the plugin is off. `auto`: the planner picks the layers. A list is `kind:ranges` parts joined by `;`, ranges like `0-3,7`, kinds `dsa_attn`, `dsv41_mixer`, `glm5next_mla`, `qwen35_ffn`, `minimax_attn`, `nemotronh_attn`, `nemotronh_mamba` or `*` (any), e.g. `dsa_attn:0-77`; the 0.5.2 MiniMax-M3 spelling `minimax_m3_attn:all` still means every attention layer. |
 | `VLLM_KNAPSACK_PROBE` | `0`/`1` (`0`) | `vllm serve` runs the probe first (single node) unless a result for the same arguments exists. |
 | `VLLM_KNAPSACK_PROBE_RESULT` | path (empty) | Probe result JSON that `auto` reads. Empty with the probe on: `$VLLM_CACHE_ROOT/tp_replication/<hash of the serve arguments>.json`. Without a result `auto` estimates activations and models the gains instead of measuring them; a result taken with other server settings is ignored with a warning, and a path that cannot be read stops the start. The checkpoint is matched by the hash of its `config.json`, not by its path, so a probe can mount it elsewhere than the server (results written before 0.5.15 still match on the path). |
 | `VLLM_KNAPSACK_SESSIONS` | integer (`0`) | Sessions whose KV stays resident; sizes the memory budget. `0`: use `VLLM_KNAPSACK_BUDGET_GIB`. |
@@ -82,6 +81,17 @@ All switches are environment variables read when vLLM starts. Write booleans as 
 | `VLLM_KNAPSACK_KV_OFFLOAD_GIB` | float (`0`) | Host RAM per rank for KV (as given to the server's KV offloading); lets the plan move idle sessions' KV there to replicate more. |
 
 `VLLM_KNAPSACK_PROBE_OUT` is set by the probe for the servers it starts; do not set it yourself.
+
+## Default plan
+
+With nothing set (0.6.0 and later) the plugin plans as `VLLM_KNAPSACK_PLAN=auto`, leaning toward plain TP:
+
+- **Memory.** Unless `VLLM_KNAPSACK_SESSIONS` or `VLLM_KNAPSACK_BUDGET_GIB` is set, the plan keeps room for the KV of `--max-num-seqs` sequences of `min(--max-model-len, 4096)` tokens, so replication does not take the KV cache a full batch needs.
+- **Gains.** Without a probe result the all-reduce time a block saves is modeled from the all-reduce timed at startup; the default plan counts half of it. A probe result (`VLLM_KNAPSACK_PROBE=1` or `VLLM_KNAPSACK_PROBE_RESULT`) is used as measured.
+- **Where it is not worth it.** TP 1 is never planned. A TP group on one node whose GPUs are all NVLink-connected is not planned either (set `VLLM_KNAPSACK_PLAN=auto` to plan it anyway).
+- **Failures.** If this vLLM does not fit a base patch, or planning fails (e.g. no local checkpoint to size the weights), the server starts in plain TP with a warning. A model whose own patch does not fit this vLLM still stops the start when served, as under `auto`: set `VLLM_KNAPSACK_PLAN=none` there.
+
+The models without a planner (Qwen4Exp, Muse Spark, Ergo, Inkling 2) are not replicated by default: use their switches.
 
 ## Online planner
 

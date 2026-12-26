@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """vLLM general plugin: applies the TP-replication pull requests as patches.
 
-vLLM loads general plugins in every process, so the patches reach the workers. The
-plugin does nothing unless one of its switches is set, and it steps aside for each
-feature the installed vLLM already ships (the upstream pull requests merged).
+vLLM loads general plugins in every process, so the patches reach the workers. With
+no switch set it plans by default (VLLM_KNAPSACK_PLAN=auto with the guards in
+`_defaults`); VLLM_KNAPSACK_PLAN=none turns it off. It steps aside for each feature
+the installed vLLM already ships (the upstream pull requests merged).
 """
 
 import importlib.util
@@ -193,8 +194,9 @@ def _ships(module: str) -> bool:
 
 
 def _on(value: object) -> bool:
-    # String switches (GLM5NEXT_MIXER) are off at "0", like the PR reads them.
-    return bool(value) and value != "0"
+    # String switches (GLM5NEXT_MIXER) are off at "0", like the PR reads them;
+    # VLLM_KNAPSACK_PLAN is off at "none".
+    return bool(value) and value not in ("0", "none")
 
 
 _import = importlib.import_module
@@ -228,6 +230,7 @@ def register() -> None:
     lenient = {p: _lenient_packages(p) for p in patches}
     if any(lenient.values()):
         _served.install()
+    by_default = _envs.default_plan()
     for patch in patches:
         packages = lenient[patch]
         with _served.lenient(packages):
@@ -235,7 +238,17 @@ def register() -> None:
                 _import(f"vllm_knapsack_weight_replication.{patch}").apply()
             except HookPointMissing as err:
                 if packages is None:
-                    raise
+                    if not by_default:
+                        raise
+                    # Nobody asked for replication: an unsupported vLLM runs plain.
+                    logger.warning(
+                        "%s vllm-knapsack-weight-replication stays off for this vLLM "
+                        "(no VLLM_KNAPSACK_* set; the patches applied so far are "
+                        "no-ops without a plan).",
+                        err,
+                    )
+                    patches = patches[: patches.index(patch)]
+                    break
                 _served.handle(packages, err)
     if patches:
         _log_when_configured(

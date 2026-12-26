@@ -151,6 +151,17 @@ def _no_workload_envs(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _switches_only_unless_set(monkeypatch):
+    """Unset, VLLM_KNAPSACK_PLAN plans by default (0.6.0); the tests written for the
+    switches set it empty, and the default-plan tests unset it themselves."""
+    import os
+
+    if "VLLM_KNAPSACK_PLAN" not in os.environ:
+        monkeypatch.setenv("VLLM_KNAPSACK_PLAN", "")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _unshadow_envs():
     """monkeypatch.setattr(envs, NAME, ...) leaves a real attribute on teardown
     when vLLM served NAME through its module __getattr__; drop such leftovers so
