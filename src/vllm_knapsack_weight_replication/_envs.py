@@ -74,11 +74,10 @@ FLAGS: dict[str, Callable[[], Any]] = {
     # stays resident, tokens per session (0: max_model_len), decode batch, a
     # typical request's new prompt and output tokens, and the mean accepted
     # draft tokens per verify step. Without sessions, a fixed budget in GiB.
-    "VLLM_KNAPSACK_SESSIONS": lambda: int(os.getenv("VLLM_KNAPSACK_SESSIONS", "0")),
-    "VLLM_KNAPSACK_SESSION_TOKENS": lambda: int(
-        os.getenv("VLLM_KNAPSACK_SESSION_TOKENS", "0")
-    ),
-    "VLLM_KNAPSACK_DECODE_BS": lambda: int(os.getenv("VLLM_KNAPSACK_DECODE_BS", "1")),
+    # Under the default plan, unset, they follow the server (see _load_default).
+    "VLLM_KNAPSACK_SESSIONS": lambda: _load("VLLM_KNAPSACK_SESSIONS", 0),
+    "VLLM_KNAPSACK_SESSION_TOKENS": lambda: _load("VLLM_KNAPSACK_SESSION_TOKENS", 0),
+    "VLLM_KNAPSACK_DECODE_BS": lambda: _load("VLLM_KNAPSACK_DECODE_BS", 1),
     "VLLM_KNAPSACK_ISL": lambda: int(os.getenv("VLLM_KNAPSACK_ISL", "0")),
     "VLLM_KNAPSACK_OSL": lambda: int(os.getenv("VLLM_KNAPSACK_OSL", "0")),
     "VLLM_KNAPSACK_SPEC_ACCEPT": lambda: float(
@@ -120,6 +119,46 @@ def _plan() -> str:
     if plan.lower() == "none":
         return "none"
     return plan or ("auto" if default_plan() else "")
+
+
+# Session tokens the default plan keeps KV for, when max_model_len is longer.
+DEFAULT_SESSION_TOKENS = 4096
+
+
+def _load(name: str, fallback: int) -> int:
+    value = os.getenv(name)
+    if value is not None and value.strip():
+        return int(value)
+    default = _load_default(name)
+    return fallback if default is None else default
+
+
+def _load_default(name: str) -> int | None:
+    """The load the default plan assumes, from the server being built: decode
+    batch and resident sessions = --max-num-seqs, each of min(--max-model-len,
+    DEFAULT_SESSION_TOKENS) tokens. A declared SESSIONS or BUDGET_GIB keeps the
+    sessions' own defaults. None: no default plan, or no config being built."""
+    if not default_plan():
+        return None
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+    except ImportError:
+        return None
+    if config is None or config.scheduler_config is None:
+        return None
+    seqs = config.scheduler_config.max_num_seqs
+    if name == "VLLM_KNAPSACK_DECODE_BS":
+        return seqs
+    declared = os.getenv("VLLM_KNAPSACK_SESSIONS", "").strip() not in ("", "0") or (
+        float(os.getenv("VLLM_KNAPSACK_BUDGET_GIB", "0") or 0) > 0
+    )
+    if declared:
+        return None
+    if name == "VLLM_KNAPSACK_SESSIONS":
+        return seqs
+    return min(config.model_config.max_model_len, DEFAULT_SESSION_TOKENS)
 
 
 def get(name: str) -> Any:

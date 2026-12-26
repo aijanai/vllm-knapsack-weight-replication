@@ -2,13 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The default plan: VLLM_KNAPSACK_PLAN=auto when no switch is set (0.6.0).
 
-Installing the package asks for replication, so it plans by default, on the
-cautious side of the planner, through four guards on its module:
-- the memory budget keeps the KV of max_num_seqs sequences of
-  min(max_model_len, DEFAULT_SESSION_TOKENS) tokens, unless
-  VLLM_KNAPSACK_SESSIONS or VLLM_KNAPSACK_BUDGET_GIB say otherwise;
-- without a probe result, the modeled all-reduce saving counts for
-  MODELED_GAIN_SCALE of itself (the model has been optimistic);
+Installing the package asks for replication, so it plans by default:
+- the load follows the server (`_envs._load_default`): decode batch and resident
+  sessions = --max-num-seqs, each of min(--max-model-len, 4096) tokens of KV;
 - a TP group on one node whose GPUs are all NVLink-connected is not planned;
 - a planning error leaves plain TP with a warning instead of stopping the start.
 VLLM_KNAPSACK_PLAN=none turns the plugin off; any explicit setting plans as before.
@@ -22,35 +18,6 @@ from vllm.logger import init_logger
 from vllm_knapsack_weight_replication import _envs
 
 logger = init_logger("vllm.knapsack.defaults")
-
-DEFAULT_SESSION_TOKENS = 4096
-MODELED_GAIN_SCALE = 0.5
-
-_config: Any = None
-
-
-class _DefaultEnvs:
-    """vllm.envs as the planner sees it under the default plan."""
-
-    def __init__(self, envs: Any) -> None:
-        self._envs = envs
-
-    def __getattr__(self, name: str) -> Any:
-        value = getattr(self._envs, name)
-        if _config is None or not _envs.default_plan() or not _sized_by_default():
-            return value
-        sc, mc = _config.scheduler_config, _config.model_config
-        if name == "VLLM_KNAPSACK_SESSIONS":
-            return sc.max_num_seqs
-        if name == "VLLM_KNAPSACK_SESSION_TOKENS" and not value:
-            return min(mc.max_model_len, DEFAULT_SESSION_TOKENS)
-        return value
-
-
-def _sized_by_default() -> bool:
-    return not (
-        _envs.get("VLLM_KNAPSACK_SESSIONS") or _envs.get("VLLM_KNAPSACK_BUDGET_GIB")
-    )
 
 
 def _nvlink_only() -> bool:
@@ -87,10 +54,8 @@ def _physical_id(dev: int) -> int:
 def _plan_blocks(original: Any) -> Any:
     @functools.wraps(original)
     def plan_blocks(blocks, vllm_config, *args, **kwargs):
-        global _config
         if not _envs.default_plan():
             return original(blocks, vllm_config, *args, **kwargs)
-        _config = vllm_config
         if _nvlink_only():
             logger.info(
                 "TP replication: the TP GPUs are NVLink-connected; plain TP "
@@ -110,28 +75,9 @@ def _plan_blocks(original: Any) -> Any:
     return plan_blocks
 
 
-def _block_gain_s(planner: Any) -> Any:
-    original = planner.block_gain_s
-
-    @functools.wraps(original)
-    def block_gain_s(block, cal):
-        gain = original(block, cal)
-        if not _envs.default_plan():
-            return gain
-        measured = cal.kind_gain_s.get(block.kind, cal.layer_gain_s)
-        if block.cls:
-            measured = cal.kind_gain_s.get(f"{block.kind}@{block.cls}", measured)
-        if measured is None:
-            gain -= (1 - MODELED_GAIN_SCALE) * cal.ar_s[block.ar_bytes]
-        return gain
-
-    return block_gain_s
-
-
 def wrap_planner(planner: Any) -> None:
     """Install the guards on the planner module; they act under the default plan."""
-    if isinstance(planner.envs, _DefaultEnvs):
+    if getattr(planner.plan_blocks, "_knapsack_default", False):
         return
-    planner.envs = _DefaultEnvs(planner.envs)
     planner.plan_blocks = _plan_blocks(planner.plan_blocks)
-    planner.block_gain_s = _block_gain_s(planner)
+    planner.plan_blocks._knapsack_default = True

@@ -84,10 +84,9 @@ All switches are environment variables read when vLLM starts. Write booleans as 
 
 ## Default plan
 
-With nothing set (0.6.0 and later) the plugin plans as `VLLM_KNAPSACK_PLAN=auto`, leaning toward plain TP:
+With nothing set (0.6.0 and later) the plugin plans as `VLLM_KNAPSACK_PLAN=auto`:
 
-- **Memory.** Unless `VLLM_KNAPSACK_SESSIONS` or `VLLM_KNAPSACK_BUDGET_GIB` is set, the plan keeps room for the KV of `--max-num-seqs` sequences of `min(--max-model-len, 4096)` tokens, so replication does not take the KV cache a full batch needs.
-- **Gains.** Without a probe result the all-reduce time a block saves is modeled from the all-reduce timed at startup; the default plan counts half of it. A probe result (`VLLM_KNAPSACK_PROBE=1` or `VLLM_KNAPSACK_PROBE_RESULT`) is used as measured.
+- **Load.** Unless set, the planner takes the load from the server: `VLLM_KNAPSACK_DECODE_BS` = `--max-num-seqs` (the all-reduce a replicated block drops is timed at that batch, with the draft's verify tokens) and, unless `VLLM_KNAPSACK_SESSIONS` or `VLLM_KNAPSACK_BUDGET_GIB` is set, the KV of `--max-num-seqs` sessions of `min(--max-model-len, 4096)` tokens stays on the GPU. Without a probe the gains are modeled from the all-reduce and HBM bandwidth timed at startup; with one (`VLLM_KNAPSACK_PROBE=1` or `VLLM_KNAPSACK_PROBE_RESULT`) they are measured.
 - **Where it is not worth it.** TP 1 is never planned. A TP group on one node whose GPUs are all NVLink-connected is not planned either (set `VLLM_KNAPSACK_PLAN=auto` to plan it anyway).
 - **Failures.** If this vLLM does not fit a base patch, or planning fails (e.g. no local checkpoint to size the weights), the server starts in plain TP with a warning. A model whose own patch does not fit this vLLM still stops the start when served, as under `auto`: set `VLLM_KNAPSACK_PLAN=none` there.
 
