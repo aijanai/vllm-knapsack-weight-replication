@@ -61,6 +61,8 @@ def _nvlink_only() -> bool:
         from vllm.platforms import current_platform
 
         group = get_tp_group()
+        if group.world_size == 1:  # TP 1: the planner itself skips it.
+            return False
         if not all(in_the_same_node_as(group.cpu_group, source_rank=0)):
             return False
         ids = [None] * group.world_size
