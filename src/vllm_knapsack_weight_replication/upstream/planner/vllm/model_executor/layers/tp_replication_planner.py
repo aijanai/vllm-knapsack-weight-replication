@@ -665,7 +665,7 @@ def kv_spill(cal: Calibration) -> tuple[int, float]:
     gib = envs.VLLM_KNAPSACK_KV_OFFLOAD_GIB
     sessions = envs.VLLM_KNAPSACK_SESSIONS
     running = max(envs.VLLM_KNAPSACK_DECODE_BS, 1)
-    if gib <= 0 or sessions <= running or not _assumed or "kv_fixed" in _assumed:
+    if gib <= 0 or sessions <= running or "kv_bytes" not in _assumed or "kv_fixed" in _assumed:
         return 0, 0.0
     if cal.h2d_bytes_per_s <= 0:
         return 0, 0.0
@@ -686,7 +686,8 @@ def kv_spill(cal: Calibration) -> tuple[int, float]:
 def check_after_warmup(kv_cache_bytes: int) -> None:
     """Warn if the KV cache vLLM sized after warmup (extensible KV cache) holds
     less than the sessions the plan kept room for."""
-    if not _assumed or "kv_fixed" in _assumed:
+    # No sessions (a fixed budget): nothing was assumed about the KV.
+    if "kv_bytes" not in _assumed or "kv_fixed" in _assumed:
         return
     need = _assumed["kv_bytes"]
     log = logger.warning if kv_cache_bytes < need else logger.info
@@ -709,7 +710,7 @@ def check_after_profile(reserve_bytes: int, kv_available_bytes: int) -> None:
 
     `reserve_bytes`: requested memory minus weights minus KV, as vLLM sized it.
     """
-    if not _assumed:
+    if "act_bytes" not in _assumed:
         return
     over = reserve_bytes - _assumed["act_bytes"]
     if over > max(_assumed["act_bytes"] * 0.05, _assumed.get("weight_margin", 0)):

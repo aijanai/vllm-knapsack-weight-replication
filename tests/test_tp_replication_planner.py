@@ -1464,3 +1464,11 @@ def test_probe_result_matches_the_checkpoint_not_the_path(tmp_path):
     old = {k: v for k, v in taken.items() if k != "checkpoint"}
     assert Q.fields_match(old, fields(probe_dir))
     assert not Q.fields_match(old, fields(serve_dir))
+
+
+def test_checks_skip_a_plan_without_sessions(monkeypatch):
+    """A fixed budget (no VLLM_KNAPSACK_SESSIONS) assumes no activations or KV:
+    the profile and warmup checks have nothing to compare (0.5.18 KeyError)."""
+    monkeypatch.setattr(P, "_assumed", {"replicated_weight_bytes": 0})
+    P.check_after_profile(2**30, 2**34)
+    P.check_after_warmup(2**34)
