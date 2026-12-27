@@ -92,6 +92,8 @@ With nothing set (0.6.0 and later) the plugin plans as `VLLM_KNAPSACK_PLAN=auto`
 
 The models without a planner (Qwen4Exp, Muse Spark, Ergo, Inkling 2) are not replicated by default: use their switches.
 
+Measured on two DGX Station GB300 (TP2 over two ConnectX-8 ports, vLLM 0.35.0, speculative decoding, 16 concurrent coding requests, 2-3 server starts per arm): with nothing set, total output throughput over plain TP was +35% on Qwen3.8-27B (all 64 MLPs), +5.4% on MiniMax-M3.1-Flash (all attention layers) and +4.3% on GLM-5.3 (all 78 sparse-MLA layers), matching or beating the explicit recipe settings (+33%, +4.7%, +3.4%). On H100 TP2 over NVLink it stays plain TP.
+
 ## Online planner
 
 Instead of replicating every layer, `VLLM_KNAPSACK_PLAN` picks which ones:
